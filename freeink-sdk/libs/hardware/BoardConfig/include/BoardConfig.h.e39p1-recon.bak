@@ -1,0 +1,424 @@
+#pragma once
+
+// ============================================================================
+//  BoardConfig.h — FreeInk SDK central board/device configuration
+//
+//  RECONSTRUCTED for the E39P1 bring-up. The target device is E39P1 (ESP32-S3 +
+//  768x552 SSD1680 B/W e-paper + Hynitron CST836U touch). Per the port brief the
+//  other device profiles (X4/X3/X4Pro/M5/Murphy/Delink/LilyGo/M5Paper/Sticky) are
+//  not needed for this build and have been removed; only the enum values, macros
+//  and struct definitions they depended on are retained so the rest of the SDK
+//  still compiles. All E39P1 pin/register values are ported verbatim from the
+//  e39p1 ESP-IDF reference firmware.
+// ============================================================================
+
+#include <Arduino.h>
+#include <cstdint>
+
+namespace BoardConfig {
+
+// Unassigned GPIO sentinel.
+constexpr int8_t PIN_UNASSIGNED = -1;
+
+// ----------------------------------------------------------------------------
+//  Device selection macros (set by the build env: -DFREEINK_DEVICE_<NAME>=1)
+// ----------------------------------------------------------------------------
+#ifndef FREEINK_DEVICE_X4
+#define FREEINK_DEVICE_X4 0
+#endif
+#ifndef FREEINK_DEVICE_X3
+#define FREEINK_DEVICE_X3 0
+#endif
+#ifndef FREEINK_DEVICE_X4PRO
+#define FREEINK_DEVICE_X4PRO 0
+#endif
+#ifndef FREEINK_DEVICE_M5
+#define FREEINK_DEVICE_M5 0
+#endif
+#ifndef FREEINK_DEVICE_MURPHY
+#define FREEINK_DEVICE_MURPHY 0
+#endif
+#ifndef FREEINK_DEVICE_DELINK
+#define FREEINK_DEVICE_DELINK 0
+#endif
+#ifndef FREEINK_DEVICE_LILYGO
+#define FREEINK_DEVICE_LILYGO 0
+#endif
+#ifndef FREEINK_DEVICE_M5PAPER
+#define FREEINK_DEVICE_M5PAPER 0
+#endif
+#ifndef FREEINK_DEVICE_STICKY
+#define FREEINK_DEVICE_STICKY 0
+#endif
+#ifndef FREEINK_DEVICE_E39P1
+#define FREEINK_DEVICE_E39P1 0
+#endif
+
+// Exactly one device must be selected.
+#if !(FREEINK_DEVICE_X4 || FREEINK_DEVICE_X3 || FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_M5 || \
+      FREEINK_DEVICE_MURPHY || FREEINK_DEVICE_DELINK || FREEINK_DEVICE_LILYGO ||             \
+      FREEINK_DEVICE_M5PAPER || FREEINK_DEVICE_STICKY || FREEINK_DEVICE_E39P1)
+#error \
+    "FreeInk: no device selected. Pass at least one -DFREEINK_DEVICE_<NAME> (X4, X3, X4PRO, M5, MURPHY, DELINK, LILYGO, M5PAPER, STICKY, E39P1) in your build env — see platformio.sample.ini."
+#endif
+
+// ----------------------------------------------------------------------------
+//  Capability derivation (per selected device)
+// ----------------------------------------------------------------------------
+// Capacitive-touch decoder is compiled in when the device carries a touch
+// controller. E39P1 ships a Hynitron CST836U on I2C 0x15. Builds may still
+// override this with an explicit -DFREEINK_CAP_TOUCH=0/1.
+#ifndef FREEINK_CAP_TOUCH
+#if FREEINK_DEVICE_E39P1
+#define FREEINK_CAP_TOUCH 1
+#else
+#define FREEINK_CAP_TOUCH 0
+#endif
+#endif
+
+// ----------------------------------------------------------------------------
+//  MCU family
+// ----------------------------------------------------------------------------
+#define FREEINK_MCU_S3                                                                                    \
+  (FREEINK_DEVICE_M5 || FREEINK_DEVICE_MURPHY || FREEINK_DEVICE_DELINK || FREEINK_DEVICE_LILYGO ||        \
+   FREEINK_DEVICE_STICKY || FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_E39P1)
+#define FREEINK_MCU_C3 (FREEINK_DEVICE_X3 || FREEINK_DEVICE_X4)
+
+// ----------------------------------------------------------------------------
+//  Display driver derivation
+// ----------------------------------------------------------------------------
+#if FREEINK_DEVICE_X4 || FREEINK_DEVICE_X3 || FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_MURPHY || \
+    FREEINK_DEVICE_DELINK || FREEINK_DEVICE_LILYGO || FREEINK_DEVICE_M5PAPER || FREEINK_DEVICE_STICKY
+#define FREEINK_DRIVER_SSD1677 1
+#else
+#define FREEINK_DRIVER_SSD1677 0
+#endif
+#if FREEINK_DEVICE_X3
+#define FREEINK_DRIVER_UC8253_X3 1
+#else
+#define FREEINK_DRIVER_UC8253_X3 0
+#endif
+#if FREEINK_DEVICE_X3
+#define FREEINK_DRIVER_UC8279 1
+#else
+#define FREEINK_DRIVER_UC8279 0
+#endif
+#if FREEINK_DEVICE_M5
+#define FREEINK_DRIVER_ED2208 1
+#define FREEINK_DRIVER_M5_OFFICIAL 1
+#else
+#define FREEINK_DRIVER_ED2208 0
+#define FREEINK_DRIVER_M5_OFFICIAL 0
+#endif
+#if FREEINK_DEVICE_MURPHY
+#define FREEINK_DRIVER_UC8253_MURPHY 1
+#else
+#define FREEINK_DRIVER_UC8253_MURPHY 0
+#endif
+#if FREEINK_DEVICE_M5PAPER
+#define FREEINK_DRIVER_LGFX_EPD 1
+#else
+#define FREEINK_DRIVER_LGFX_EPD 0
+#endif
+#if FREEINK_DEVICE_DELINK
+#define FREEINK_DRIVER_IT8951 1
+#else
+#define FREEINK_DRIVER_IT8951 0
+#endif
+
+// E39P1 carries an SSD1680 (768x552 B/W) — its own driver, derived from the device.
+#if FREEINK_DEVICE_E39P1
+#define FREEINK_DRIVER_SSD1680 1
+#else
+#define FREEINK_DRIVER_SSD1680 0
+#endif
+
+// ----------------------------------------------------------------------------
+//  Enumerations
+// ----------------------------------------------------------------------------
+enum class Board : uint8_t {
+  Xxx,
+  XteinkX4,
+  XteinkX3,
+  XteinkX3Uc8279,
+  XteinkX4Pro,
+  Sticky,
+  E39P1,
+};
+
+enum class DisplayController : uint8_t { SSD1677, UC8253, ED2208, LgfxEpd, IT8951, UC8279, SSD1680 };
+
+enum class TouchController : uint8_t { None, Chsc6x, Gt911, Hynitron };
+
+enum class InputStyle : uint8_t {
+  XteinkAdcLadder,         // resistor ladder on two ADC pins (X3/X4)
+  DigitalButtons,          // plain active-low GPIO buttons
+  DigitalConfirmBackHold,  // confirm held > N ms synthesizes BACK (M5 PaperColor)
+  DigitalConfirmPowerHold, // confirm click, power hold on a shared GPIO
+  DigitalFiveKey,          // 3 physical GPIO keys + synthesized events (Murphy M3)
+  SingleAdcDualButton,     // one ADC pin, two buttons at distinct voltages
+  E39P1AdcLadder,          // E39P1: one ADC pin (GPIO9/ADC1_CH8), 6-key ladder
+};
+
+enum class AudioOutput : uint8_t { None, I2sEs8388, I2sEs8311, I2sDac };
+enum class GaugeType : uint8_t { None, Max17048, Cw2017 };
+enum class ImuType : uint8_t { None, Bmi160, Qma6100P, Lsm6ds3, Qmi8658 };
+enum class RtcType : uint8_t { None, Bm8563, Pcf8563, Ds3231 };
+enum class LedColorOrder : uint8_t { RGB, GRB, BRG, RGBW };
+enum class MicInput : uint8_t { None, Analog, Pdm };
+
+// ----------------------------------------------------------------------------
+//  Sub-structs
+// ----------------------------------------------------------------------------
+struct DisplayPins {
+  int8_t sclk;
+  int8_t mosi;
+  int8_t cs;
+  int8_t dc;
+  int8_t rst;
+  int8_t busy;
+  int8_t powerEnable;
+};
+
+struct SdPins {
+  int8_t sclk;
+  int8_t mosi;
+  int8_t miso;
+  int8_t cs;
+  uint32_t spiHz;
+  int8_t powerEnable;
+  bool powerActiveHigh;
+  bool separateSpi;
+};
+
+struct InputPins {
+  int8_t confirm;
+  int8_t back;
+  int8_t left;
+  int8_t right;
+  int8_t up;
+  int8_t down;
+  int8_t power;
+  bool powerActiveHigh;
+  int8_t adcPin;  // single-ADC resistor-ladder pin (E39P1: GPIO9 = ADC1_CH8)
+};
+
+struct SdmmcPins {
+  int8_t clk;
+  int8_t cmd;
+  int8_t d0;
+  int8_t d1;
+  int8_t d2;
+  int8_t d3;
+  int8_t busWidth;
+};
+
+struct FrontlightConfig {
+  int8_t gpio;
+  int8_t gpioWarm;
+};
+
+struct AudioConfig {
+  AudioOutput output;
+  int8_t codecAddr;
+  int8_t codecSda;
+  int8_t codecScl;
+  int8_t enable;
+  bool enableActiveHigh;
+  int8_t ampEnable;
+  int8_t mclk;
+  int8_t bclk;
+  int8_t lrclk;
+  int8_t dout;
+};
+
+struct LedConfig {
+  LedColorOrder colorOrder;
+  int count;
+  int8_t data;
+  int8_t pmicRgbPower;
+};
+
+struct OrientationProfile {
+  bool mirrorX;
+  bool mirrorY;
+};
+
+struct GaugeConfig {
+  int gaugeAddr;
+  int i2cBus;
+};
+
+struct MicConfig {
+  MicInput input;
+  int8_t enable;
+  bool enableActiveHigh;
+  int8_t clk;
+  int8_t data;
+};
+
+struct SensorsConfig {
+  int imuAddr;
+  ImuType imuType;
+  int rtcAddr;
+  RtcType rtcType;
+  int tempHumidityAddr;
+};
+
+struct PowerConfig {};
+
+struct TouchConfig {
+  TouchController controller;
+  int8_t sda;
+  int8_t scl;
+  int8_t irq;
+  int8_t reset;
+  int i2cAddress;
+  int i2cAddressAlt;
+  int rawMinX;
+  int rawMaxX;
+  int rawMinY;
+  int rawMaxY;
+  bool synthesizeConfirm;
+  bool irqActiveLow;
+  bool gt911CoordsAtByte0;
+  int8_t powerEnable;
+  bool swapXY;
+  bool flipX;
+  bool flipY;
+  bool hasHomeKey;
+  bool powerEnableActiveHigh;
+};
+
+// ----------------------------------------------------------------------------
+//  BoardProfile — one aggregate per device
+// ----------------------------------------------------------------------------
+struct BoardProfile {
+  Board board;
+  const char* name;
+  InputStyle inputStyle;
+  DisplayController displayController;
+  int displayWidth;
+  int displayHeight;
+  DisplayPins display;
+  uint32_t displaySpiHz;
+  SdPins sd;
+  InputPins input;
+  int8_t batteryAdc;
+  int8_t batteryChargeStatus;
+  float batteryDividerMultiplier;
+  int8_t usbDetect;
+  TouchConfig touch;
+  FrontlightConfig frontlight;
+  AudioConfig audio;
+  LedConfig leds;
+  OrientationProfile orientation;
+  SdmmcPins sdmmc;
+  GaugeConfig batteryGauge;
+  MicConfig mic;
+  SensorsConfig sensors;
+  float uiScale;
+  PowerConfig power;
+};
+
+// ----------------------------------------------------------------------------
+//  NO_* sentinels (unconfigured subsystems)
+// ----------------------------------------------------------------------------
+constexpr FrontlightConfig NO_FRONTLIGHT{PIN_UNASSIGNED, PIN_UNASSIGNED};
+constexpr AudioConfig NO_AUDIO{AudioOutput::None,    PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED,
+                               PIN_UNASSIGNED, false, PIN_UNASSIGNED, PIN_UNASSIGNED,
+                               PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED};
+constexpr LedConfig NO_LEDS{LedColorOrder::RGB, 0, PIN_UNASSIGNED, PIN_UNASSIGNED};
+constexpr OrientationProfile NO_FLIP{false, false};
+constexpr GaugeConfig NO_GAUGE{0, 0};
+constexpr MicConfig NO_MIC{MicInput::None, PIN_UNASSIGNED, false, PIN_UNASSIGNED, PIN_UNASSIGNED};
+constexpr SensorsConfig NO_SENSORS{0, ImuType::None, 0, RtcType::None, 0};
+
+// ----------------------------------------------------------------------------
+//  E39P1 — ESP32-S3, SSD1680 (768x552 B/W) + Hynitron CST836U touch
+//  Ported from the e39p1 ESP-IDF reference firmware.
+//    EPD SPI : SCK=6 SDA/MOSI=7 CS=5 DC=4 RST=8 BUSY=17, BKLT=12 (panel power-enable)
+//    Touch   : SDA=47 SCL=48 INT=18 RST=21, I2C addr 0x15, I2C bus 0
+//    SDMMC   : CLK=36 CMD=35 D0=37 D1=38 D2=33 D3=34 (4-bit)
+//    Buttons : single ADC (GPIO9 = ADC1_CH8), 6-key resistor ladder (PU1/PD1/K1..K4)
+//              thresholds (12-bit,12dB): PU1<=677 PD1<=1204 K1<=1773 K2<=2270
+//              K3<=2724 K4<=3536 NONE>3536  — ported verbatim from e39p1 key_test.cpp
+//    LED     : none on this build (NO_LEDS)
+// ----------------------------------------------------------------------------
+constexpr BoardProfile E39P1 = {
+    Board::E39P1,
+    "e39p1",
+    InputStyle::E39P1AdcLadder,
+    DisplayController::SSD1680,
+    768,
+    552,
+    {6, 7, 5, 4, 8, 17, 12},  // SCK6 MOSI(SDA)7 CS5 DC4 RST8 BUSY17, BKLT(panel power-en)12
+    10000000,                 // displaySpiHz: 10 MHz
+    {PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED, 0, PIN_UNASSIGNED, false, false},
+    {PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED,
+     PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED, false, 9},  // adcPin=9 (GPIO9=ADC1_CH8)
+    PIN_UNASSIGNED,  // batteryAdc
+    PIN_UNASSIGNED,  // batteryChargeStatus
+    2.0f,            // batteryDividerMultiplier
+    PIN_UNASSIGNED,  // usbDetect
+    {TouchController::Hynitron, 47, 48, 18, 21, 0x15, 0, 0, 767, 0, 551,
+     true,   // synthesizeConfirm: touch tap -> BTN_CONFIRM
+     true,   // irqActiveLow
+     false,  // gt911CoordsAtByte0 (n/a for Hynitron)
+     PIN_UNASSIGNED,  // powerEnable (touch always powered)
+     false,  // swapXY — pending hardware validation
+     false,  // flipX  — pending hardware validation
+     false,  // flipY  — pending hardware validation
+     false,  // hasHomeKey
+     true},  // powerEnableActiveHigh (n/a; no touch power rail)
+    NO_FRONTLIGHT,
+    NO_AUDIO,
+    NO_LEDS,
+    NO_FLIP,
+    {36, 35, 37, 38, 33, 34, 4},  // SDMMC 4-bit (from e39p1 Kconfig SD group)
+    NO_GAUGE,
+    NO_MIC,
+    NO_SENSORS,
+    1.2f,  // uiScale: touch device — finger-sized chrome
+    {}};
+
+// ----------------------------------------------------------------------------
+//  Framebuffer sizing + active-device selection
+// ----------------------------------------------------------------------------
+constexpr uint32_t panelBytes(const BoardProfile& p) {
+  return static_cast<uint32_t>(p.displayWidth / 8) * static_cast<uint32_t>(p.displayHeight);
+}
+
+constexpr uint32_t MAX_FRAMEBUFFER_BYTES = (FREEINK_DEVICE_E39P1 ? panelBytes(E39P1) : 0u);
+
+// Default board when exactly one device is selected at compile time.
+#if FREEINK_DEVICE_E39P1
+constexpr BoardProfile DEFAULT_DEVICE = E39P1;
+#elif FREEINK_DEVICE_X4
+constexpr BoardProfile DEFAULT_DEVICE = E39P1;  // placeholder; only E39P1 is wired
+#else
+constexpr BoardProfile DEFAULT_DEVICE = E39P1;
+#endif
+
+// Mutable active profile, selected at runtime by selectDevice().
+inline BoardProfile ACTIVE = DEFAULT_DEVICE;
+
+inline void selectDevice(Board b) {
+#if FREEINK_DEVICE_E39P1
+  if (b == Board::E39P1) {
+    ACTIVE = E39P1;
+    return;
+  }
+#endif
+  // Builds that target other boards compile this path as a no-op: only the
+  // device(s) selected via -DFREEINK_DEVICE_* carry a profile, so a runtime
+  // selectDevice() for an uncompiled board simply leaves ACTIVE untouched.
+  (void)b;
+}
+
+inline bool isE39P1() { return ACTIVE.board == Board::E39P1; }
+inline bool hasTouch() { return ACTIVE.touch.controller != TouchController::None; }
+inline bool holdPowerRails() { return false; }
+inline bool isM5StackPaperColor() { return false; }
+
+}  // namespace BoardConfig

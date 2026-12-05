@@ -1,0 +1,2422 @@
+#include "TxtReaderActivity.h"
+
+#include <BidiUtils.h>
+#include "network/ReadProgressReporter.h"  // 阅读退出时关闭计时器并上报时长
+#include "NvsStore.h"        // NvsStore::instance().setReopenFile(type, path): 静默重启前写续开记录 —— onExit 退不出 _prevFb 写 7/8/9(回 TXT 上一级界面); initializeReader 借帧构建写 11/12/13(重开本书)
+#include "SilentRestart.h"   // silentRestart(): 软重启整理堆碎片; txtBuildRestartBudgetReset(): 重开命中完整缓存后清零 TXT 构建重启预算(目标=HOME / 重开本书)
+#include <FontCacheManager.h>
+#include <FsHelpers.h>
+#include <GfxRenderer.h>
+#include <HalDisplay.h>        // 全局 display 对象: releasePrevFrameBuffer()(仅退出上报 OOM 时释放 52KB 差分基准, 给 wolfSSL 握手腾堆)
+#include <HalStorage.h>
+#include <SdCardFont.h>        // SdCardFont::reapTombstonesNow(): render 跳帧路径主动收割过期墓碑(2026-10-27 墓碑饿死修复)
+#include <I18n.h>
+#include <Serialization.h>
+#include <Utf8.h>
+#include <Arduino.h>  // millis(): 阅读时长统计 / 自动翻页节流 / toast 计时
+#include "util/TaskWatchdog.h"  // resetTaskWatchdogIfSubscribed(): 长循环周期喂 TWDT; 仅当前任务已订阅才生效(render 任务未订阅时为静默 no-op, 不再打印 task not found)
+#include "activities/ActivityResult.h"  // MenuResult / PageResult / ActivityResult / std::holds_alternative / std::get
+
+#include "CrossPointSettings.h"
+#include "CrossPointState.h"
+#include "MappedInputManager.h"
+#include "ProgressFile.h"
+#include "ReaderUtils.h"
+#include "RecentBooksStore.h"
+#include "components/UITheme.h"
+#include "fontIds.h"
+
+#include "TxtReaderBookmarksActivity.h"
+#include "TxtReaderMenuActivity.h"
+#include "util/BookmarkUtil.h"
+#include "util/TxtBookmarkFile.h"
+
+#include <algorithm>
+#include <esp_heap_caps.h>  // heap_caps_get_largest_free_block(MALLOC_CAP_8BIT): 查最大连续 DRAM 块(分配前闸门, 防 -fno-exceptions 下 OOM 直接 terminate)
+
+namespace {
+constexpr size_t CHUNK_SIZE = 8 * 1024;  // 8KB chunk for reading
+// [2026-10-08] 已撤回收敛前的"_prevFb 释放/回收"方案: 释放 ~52KB 差分基准后堆碎片使其无法回收(用户明确指出),
+//   故不再为远跳临时释放 _prevFb。改为打开前同步建完整索引(pre-build, 见 initializeReader), 远跳走直接分支,
+//   全程保留 _prevFb 差分无闪。kJumpRebuildMinLargest 阈值常量随之删除(不再有判定点)。
+// Cache file magic and version
+constexpr uint32_t CACHE_MAGIC = 0x54585449;  // "TXTI"
+constexpr uint8_t CACHE_VERSION = 6;          // [2026-09-29] v6: UTF-16 断行修复后旧索引的 pageOffsets 是错位偏移,必须 bump 作废重建
+                                              // (v5: + eofReached_ 标志: 允许部分索引落盘(未到 EOF 也能缓存, 下次秒开))
+}  // namespace
+
+void TxtReaderActivity::onEnter() {
+  Activity::onEnter();
+
+  if (!txt) {
+    return;
+  }
+
+  ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+
+  // 【阅读时长 / 自动翻页】载入本书已存秒数、记录本次会话起点、同步菜单设置的自动翻页间隔与节流时间戳。
+  readingSecondsTotal_ = loadReadingSeconds();
+  sessionStartMs_ = millis();
+  autoTurnOption_ = SETTINGS.readerAutoTurnOption;
+  autoTurnLastMs_ = millis();
+
+  txt->setupCacheDir();
+
+  // [2026-10-27 用户指令·会话无 _prevFb] 阅读会话全程释放 52KB 差分基准: 风暴根因是
+  //   "52KB _prevFb + mini 16KB + overflow 32 槽 + 系统" 把 296KB 堆压到 largest 7K 级
+  //   (2026-10-27 log: 首帧 p18 即 seek-bitmap ×N 风暴 + INT_WDT 崩机)。参数调优(v8~v13)
+  //   治标不治本, 按用户指令直接弃掉差分快刷: baseless 下 displayBuffer 每页 SOFT 白刷
+  //   (~600-880ms, 无差分), 换 52KB 连续块全程空给字体位图/SD 缓冲 —— 风暴失去生存空间。
+  //   作用: display.setBaselessMode(true) —— 释放 _prevFb(52KB, 幂等) 并置 baseless 标志,
+  //         此后 displayBuffer 走全刷且【不会】自动重建 _prevFb(传书类界面同款机制)。
+  sessionBaseless_ = true;
+  display.setBaselessMode(true);
+
+  // Save current txt as last opened file and add to recent books
+  auto filePath = txt->getPath();
+  auto fileName = filePath.substr(filePath.rfind('/') + 1);
+  APP_STATE.openEpubPath = filePath;
+  APP_STATE.saveToFile();
+
+  // 2026-08-13: 检索同目录封面图片作为「最近图书」封面路径。仅 BMP 能被当前封面渲染器
+  // (BaseTheme/Lyra/Lyra3Covers/RoundedRaff 的 drawRecentBookCover, 内部用 Bitmap.parseHeaders
+  // 要求 bfType==0x4D42) 直接渲染; PNG/JPG 会因 parse 失败而回退为「无封面」。无论格式如何都写入
+  // coverBmpPath, 待后续扩展渲染管线以原生支持 PNG/JPG(见 findCoverImageInSameDir 注释)。
+  const std::string coverPath = findCoverImageInSameDir(filePath);
+  RECENT_BOOKS.addBook(filePath, fileName, "", coverPath);
+
+  // Trigger first update
+  requestUpdate();
+}
+
+void TxtReaderActivity::onExit() {
+  // [2026-09-24] pages/totalPage 改为百分比上报(与 EPUB 同约定: pages=全书进度%[0,100], totalPage=100)。
+  //   当前页 0 基, 已读=currentPage+1; 全书进度% = (currentPage+1)/totalPages*100, 四舍五入并钳到 [0,100]。
+  const int txtProgressPercent = (totalPages > 0)
+      ? static_cast<int>((currentPage + 1) * 100.0f / totalPages + 0.5f)
+      : 0;
+  const int txtPages = (txtProgressPercent < 0) ? 0 : (txtProgressPercent > 100 ? 100 : txtProgressPercent);
+
+  // [2026-09-24] 书名/路径须在 txt.reset() 之前抓取(之后悬空); 供下方 setBookProgress 透传与重启续开路径使用。
+  std::string bookTitle = txt ? txt->getTitle() : "";
+  std::string exitPath  = txt ? txt->getPath()  : "";
+
+  Activity::onExit();
+
+  // [2026-10-12 全局方向] 不再强制恢复 Portrait: 退出阅读器后保持 SETTINGS.orientation
+  //   (全局方向, 与 EpubReaderActivity::onExit 同构; 开机时 main.cpp setup 后已统一应用)。
+  ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+
+  // 【阅读时长】本会话时长累加后落盘(必须在 txt.reset() 之前, 否则取不到缓存目录)
+  {
+    const uint32_t sessionSec = (millis() - sessionStartMs_) / 1000;
+    saveReadingSeconds(readingSecondsTotal_ + sessionSec);
+  }
+  // 【阅读菜单设置持久化】深色 / 自动翻页 / 行距段距 经手动 toJson/fromJson 存 NVS, 退出时一并落盘
+  // [2026-10-27 退出崩溃修复] saveToFile 内部 toJson→getSettingsList→std::function 装箱走
+  //   libstdc++ 的 operator new, 堆耗尽时其内部抛 std::bad_alloc(-fno-exceptions 只管本仓库
+  //   代码, 预编译库内部的 throw 拦不住)→ std::terminate → abort → 重启(addr2line 实证:
+  //   onExit→saveToFile→SettingsList.h:132 new, free=7.6KB 时刻)。本项目 -fno-exceptions
+  //   无法 try/catch, 改用【堆闸】: free<16KB 时跳过本次保存(仅 UI 偏好, 丢失无害,
+  //   下次正常退出补存), 退出路径永不崩机。
+  if (ESP.getFreeHeap() >= 16u * 1024u) {
+    SETTINGS.saveToFile();
+  } else {
+    LOG_ERR("TRS", "skip settings save on exit: free=%u too low", (unsigned)ESP.getFreeHeap());
+  }
+
+  // [2026-09-18] 退出时落盘已建索引(含部分构建): 下次打开若进度页落在已建范围内即秒开,
+  //   不再每次从头重建。eofReached_ 标志已随缓存写入, 部分索引也能正确恢复为"未到 EOF"续建态。
+  if (!pageOffsets.empty()) {
+    savePageIndexCache();  // 已建索引落盘(无论是否到 EOF), 供下次秒开
+  }
+  pageOffsets.clear();
+  // [2026-10-26 驻留] 退出时复位驻留态(索引本体在 SD 完好, 无需任何落盘动作; 防状态残留到复用场景)。
+  indexOnSd_ = false;
+  indexOffsetsStart_ = 0;
+  prefetchValid_ = false;    // [翻页预取 2026-10-21] 退出时清预载态
+  prefetchForPage_ = -1;
+  prefetchLines_.clear();    //   并释放预载行占用的堆内存
+  currentPageLines.clear();
+  rebuildPending_ = false;   // [2026-09-18] 退出时清协作态, 避免残留标志影响下次进入
+  jumpTargetPage_ = -1;
+  rebuildAnchorOffset_ = 0;
+  APP_STATE.readerActivityLoadCount = 0;
+  APP_STATE.saveToFile();
+  txt.reset();
+
+  // 退出阅读器时释放 SD 字体渲染缓存（字形位图/advance 表），
+  // 使 free/largest 回弹到接近打开前水平，不常驻内存。
+  renderer.releaseSdCardFontCaches();
+
+  // [2026-09-24] 参考 EPUB/PDF 做法: 退出时若需要上报(setBookProgress 周期内首次 + 云端书), 此刻堆仍被阅读会话占满,
+  //   TLS 握手会 OOM(日志实证: free 跌到 3KB、esp_wifi_init 报 ESP_ERR_NO_MEM)。故释放内存 + 释放 _prevFb 差分基准后
+  //   阻塞上报, 再静默重启; 重启后由 type=7(文件浏览器来源)或 type=8(最近阅读来源)路由(main.cpp)回 TXT 的"上一级"界面
+  //   (文件浏览器定位到本书所在目录, 或最近阅读列表), 而非重开 TXT 本身(用户 09-24 纠正: 与 EPUB/PDF 同行为)。
+  if (ReadProgressReporter::shouldReportReadingProgress(txtPages, 100)) {
+    // 软重启全程 ~2s 且屏幕保留旧画面, 先明示"正在保存状态"避免用户以为按键无响应/死机。
+    GUI.drawPopup(renderer, tr(STR_SAVING_STATUS));  // 自行刷屏, 叠加"正在保存状态"提示框
+    delay(500);                                // 等 e-ink 物理刷新完成(BUSY ~0.4-0.9s), 保证 toast 真实上屏
+
+    // 作用: display.releasePrevFrameBuffer() —— 释放 ~52KB 差分基准帧缓冲(幂等, 内部 _prevFb 为 null 时直接返回)。
+    //   上方已释放阅读会话内存, 但 _prevFb 仍占 ~52KB 连续 DRAM, 是 wolfSSL 握手 OOM 的根因; 释放后
+    //   free/largest 回弹, 握手不易 OOM。时序安全: toast 已物理上屏且此后不再刷新屏幕, 释放不影响已显示内容。
+    display.releasePrevFrameBuffer();           // 释放 52KB, 给上报腾堆
+
+    ReadProgressReporter::stopAndReportReadingProgressBlocking(txtPages, 100, bookTitle);  // 阻塞等结果(成功/失败均返回)
+
+    // 重启后回 TXT 的"上一级"界面(type=7=文件浏览器定位到本书目录 / type=8=最近阅读列表 / type=9=主页, 与 EPUB/PDF 同机制);
+    //   三态由 goToReader 注入的来源标记决定: 从最近阅读打开→type=8 回最近阅读; 从文件浏览器打开→type=7 回文件浏览器;
+    //   其它入口(Home 继续阅读挂件 / PhonePush / Web / KOReader)→type=9 回主页(而非错误地跳 sdcard)。
+    //   [2026-10-23] 映射集中到 ActivityManager::readerReopenType(): 选择器来源→10, 列表来源→8, 文件浏览器→7, 其它→9。
+    //   clearReopen 由 main.cpp 路由消费时执行, 此处只写。
+    const uint8_t reopenType = activityManager.readerReopenType();
+    NvsStore::instance().setReopenFile(reopenType, exitPath);
+    // [2026-10-20] 软重启前弹"正在跳转"toast...(与 VRCode 范式一致)。
+    GUI.drawPopup(renderer, tr(STR_JUMPING));
+    delay(1200);  // 等 e-ink 物理刷新完成(BUSY ~0.4-0.9s)再重启, 保证 toast 真实上屏可见
+    silentRestart();                           // 软重启(整理堆碎片) → 重启后路由按 reopenType(7/8/9) 回 TXT 的上一级界面
+    return;                                    // ESP.restart() 为硬复位, 此处仅防御性收尾
+  }
+
+  // [2026-10-08] 已撤销"前向跳页 _prevFb 不可恢复 → 退出静默重启"分支: 远跳不再释放 _prevFb(见 requestJumpToPage),
+  //   故不会进入不可恢复态; 此分支删除。上报路径(上方)的静默重启保留(为给 wolfSSL 握手腾 52KB 堆)。
+
+  // [2026-09-24] 周期内非首次(或特征码无效)也需推进 NVS 计数, 否则 5 周期永远卡在 skip 态,
+  //   后续阅读再也不会触发上报; 仅推进计数、不连网(详见 ReadProgressReporter::consumeReadSlotIfActive)。
+  ReadProgressReporter::consumeReadSlotIfActive();
+
+  // [2026-10-26 Msg7·借帧重开] 开书借出态的"整会话白闪"已通过 initializeReader 构建后立即静默重启重开本书
+  //   (命中完整缓存不再借帧)根除; 此处仅保留【退出期兜底】: 若退出时堆碎片导致 52KB 差分基准无法恢复
+  //   (largest<52KB —— 即 ensurePrevFrameBuffer 返回 false), 与其让下一个界面走 baseless 降级全刷(每帧白闪、
+  //   无差分), 不如回收 _prevFb 后静默重启整理堆碎片 —— 重启后堆全新、_prevFb 自然重建为全白,
+  //   由 reopen type(7/8/9, readerOrigin 映射)路由回 TXT 的上一级界面(文件浏览器/最近阅读/主页)。
+  //   正常会话(阅读内存已释放、堆已恢复)ensure 成功 → 预约一次白刷全清, 保证下一界面差分开局干净无残影, 不重启。
+  //   [2026-10-27 回退] "退出一律静默重启"试点实测退出偏慢, 已按用户指令回退: 恢复"ensure 成功 →
+  //   会话内返回"; 开书失败的低堆场景改在 initializeReader 侧做"失败 → 静默重启重开本书"。
+  // [2026-10-27 会话无 _prevFb·GC 黑闪根除] baseless 会话在此(且仅在此【非上报路径】)恢复常规
+  //   模式: 上方上报路径的两个弹窗(SAVING_STATUS/JUMPING)保持 baseless —— displayBuffer 走降级
+  //   路径自动预约 LUT_SOFT 白刷, 且不重建 _prevFb。若提前清标志(曾有版本放在 onExit 开头),
+  //   弹窗推屏会触发 ensure 重建 52KB 基准(内部自动预约 _forceFullClear, 见
+  //   FreeInkDisplay::ensurePrevFrameBuffer)→ 驱动走 LUT_GC → "正在保存状态"/"正在跳转"
+  //   各黑闪一次。此处清标志后 ensure 重建 52KB 给下一个界面(本会话 52KB 本就空闲 + 字体缓存
+  //   已释放, 堆足够), 下方 forceSoftClearNext 把这次全清预约成白刷; 拿不回仍走静默重启兜底。
+  //   上报路径以 silentRestart 结束, 重启后全新启动态天然无 baseless 残留。
+  sessionBaseless_ = false;
+  display.setBaselessMode(false);  // 仅清标志, 不重建
+  if (!display.ensurePrevFrameBuffer()) {
+    LOG_ERR("TRS", "TxtReader onExit: failed to recover _prevFb (low memory) -> silent restart");
+    display.releasePrevFrameBuffer();   // 回收 52KB 差分基准(幂等, 已为 null 时直接返回)
+    GUI.drawPopup(renderer, tr(STR_JUMPING));  // 自行刷屏, 明示"正在跳转"
+    delay(1200);                      // 等 e-ink 物理刷新完成(BUSY ~0.4-0.9s)再重启, 保证 toast 真实上屏
+    const uint8_t reopenType = activityManager.readerReopenType();
+    NvsStore::instance().setReopenFile(reopenType, exitPath);
+    silentRestart();                  // 软重启(整理堆碎片) → 重启后路由按 reopenType(7/8/9) 回 TXT 的上一级界面
+    return;                           // ESP.restart() 为硬复位, 防御性收尾
+  }
+  display.forceSoftClearNext();  // 退出时堆已恢复: 白刷全清, 保证下一界面差分开局干净无残影
+  LOG_DBG("TRS", "TxtReader onExit: _prevFb recovered, forceSoftClearNext armed");
+
+  // 无需上报: 正常退出。上方内存已释放, ActivityManager 切走时由 clearToBlack 负责过渡黑屏。
+}
+
+// 【作用】在 filePath 同目录下检索封面图片, 命中即返回其绝对路径; 整目录无图片则返回 ""。
+//         检索优先级: ① 与本书同名(去扩展名)的图片; ② 以 "cover" 开头的图片;
+//         ③ 任意 .bmp; ④ 任意图片(.png/.jpg/.jpeg/.gif)。
+//         注意: 当前「最近图书」封面渲染器(BaseTheme/Lyra/Lyra3Covers/RoundedRaff 的 drawRecentBookCover)
+//         仅支持 BMP —— Bitmap::parseHeaders() 要求 bfType==0x4D42, PNG/JPG 会 parse 失败并回退为「无封面」。
+//         因此本函数无论找到哪种图片都写进 coverBmpPath: BMP 立即可用, 非 BMP 待后续扩展渲染管线。
+// 【入参】filePath — 当前打开的 txt 绝对路径。
+// 【返回值】std::string — 封面图片的绝对路径, 或 ""(同目录无图片)。
+std::string TxtReaderActivity::findCoverImageInSameDir(const std::string& filePath) const {
+  const size_t slash = filePath.rfind('/');
+  // 目录: 保留末尾 '/', 方便后面 dir + 文件名 拼出绝对路径。
+  const std::string dir = (slash == std::string::npos) ? std::string("/") : filePath.substr(0, slash + 1);
+  const std::string base = (slash == std::string::npos) ? filePath : filePath.substr(slash + 1);
+  const size_t dot = base.rfind('.');
+  const std::string stem = (dot != std::string::npos && dot > 0) ? base.substr(0, dot) : base;
+
+  const auto files = Storage.listFiles(dir.c_str(), 200);
+  std::string sameName;  // 与本书同名(去扩展名)的图片
+  std::string coverImg;  // 以 "cover" 开头的图片
+  std::string anyBmp;    // 任意 .bmp
+  std::string anyImg;    // 任意图片(兜底)
+
+  for (const auto& f : files) {
+    std::string name = f.c_str();  // listFiles 可能返回带目录前缀, 统一剥到纯文件名
+    const size_t fs = name.rfind('/');
+    if (fs != std::string::npos) name = name.substr(fs + 1);
+    if (name.empty()) continue;
+    if (name.back() == '/') continue;  // 跳过子目录条目
+    // 仅接受图片扩展名。
+    const bool isImg = FsHelpers::hasBmpExtension(name) || FsHelpers::hasPngExtension(name) ||
+                       FsHelpers::hasJpgExtension(name) || FsHelpers::hasGifExtension(name);
+    if (!isImg) continue;
+
+    if (anyImg.empty()) anyImg = name;
+    if (anyBmp.empty() && FsHelpers::hasBmpExtension(name)) anyBmp = name;
+    if (coverImg.empty() && name.rfind("cover", 0) == 0) coverImg = name;
+    if (sameName.empty() && !stem.empty()) {
+      const size_t nd = name.rfind('.');
+      const std::string nstem = (nd != std::string::npos) ? name.substr(0, nd) : name;
+      if (nstem == stem) sameName = name;
+    }
+  }
+
+  // 优先级: 同名 > cover > 任意 bmp > 任意图片。
+  const std::string chosen =
+      !sameName.empty() ? sameName : (!coverImg.empty() ? coverImg : (!anyBmp.empty() ? anyBmp : anyImg));
+  if (chosen.empty()) return "";
+  return dir + chosen;
+}
+
+void TxtReaderActivity::loop() {
+  if (ReaderUtils::handleBackNavigation(mappedInput, activityManager, txt ? txt->getPath().c_str() : "",
+                                        {this, [](void* ctx) { static_cast<TxtReaderActivity*>(ctx)->onGoHome(); }})) {
+    return;
+  }
+
+  // [2026-09-14 WDT 修复·方案A] 懒重建进行中: 按时间预算增量扩展索引到保留位置(anchor),
+  //   每次主循环迭代只花 ~20ms, 返回后 Arduino 外层循环喂 Task WDT —— 不再阻塞分钟级导致
+  //   task_wdt abort(菜单改方向/行距的旧路径即如此)。期间翻页/菜单输入暂停(索引未覆盖目标页,
+  //   正文不可渲染), Back 退出仍可用(上方已处理); 构建完成即 requestUpdate 恢复正文显示。
+  if (rebuildPending_) {
+    // 分帧协作: 远跳(jumpTargetPage_>=0)走 extendIndexToJumpTarget 按页索引扩展; 否则(菜单改方向/行距)
+    // 走 extendIndexToAnchor 按保留偏移扩展。两者都是预算式, 每次返回即喂 TWDT, 不再阻塞 loopTask。
+    if (jumpTargetPage_ >= 0) extendIndexToJumpTarget(jumpTargetPage_);
+    else extendIndexToAnchor();
+    return;
+  }
+
+  // [2026-10-27 v9 skip-frame 自动重渲染] render 任务跳帧(pageOffsetAt 失败)后在此补渲染同一页。
+  //   loop() 跑在主任务, render 跑在 render 任务 —— 与 auto-turn 同款跨任务约定: 只置
+  //   requestUpdate 标志/发 notify, 不直接碰渲染状态(见 L271 注释的跨任务铁律)。
+  //   计数在触发时递增, 达 8 次(≈4s, 覆盖实测 3~4s 的 SD 故障窗口)后放弃等按键;
+  //   渲染成功帧会清零计数(见 render() 页起点读取成功分支)。
+  if (pageOffsetRetryPending_) {
+    if (pageOffsetRetryCount_ >= 8) {
+      pageOffsetRetryPending_ = false;  // 放弃: SD 故障窗口超时, 等用户下一次按键
+    } else if (millis() >= pageOffsetRetryAtMs_) {
+      pageOffsetRetryCount_++;
+      pageOffsetRetryPending_ = false;
+      LOG_DBG("TRS", "auto re-render p%d after skip (attempt %u/8)", currentPage, pageOffsetRetryCount_);
+      requestUpdate();
+      return;
+    }
+  }
+
+  // [2026-10-26 回退] 曾在此处加 loop() 空闲期 extendIndexBackground 以提速后台索引 —— **已撤回**。
+  //   根因: render()/render 尾部跑在 render 任务(core1, ActivityManager::renderTaskLoop), loop() 跑在
+  //   主任务(core0); 两任务并发调用同一个非线程安全的索引构建器 + SdCardFont 内部状态 → 主任务
+  //   buildAdvanceTable/onGlyphMiss 改写字体 overflow/advance 缓存的同时, render 任务 PrewarmScope ctor
+  //   → clearCache → clearOverflow 对同一批指针 delete[] → "free() target pointer is outside heap areas"
+  //   断言崩溃(设备 log 已 addr2line 钉死, elf ff765c772)。索引补全只允许留在 render 任务内
+  //   (render 尾部 + rebuildPending_ 分支), 任何跨任务调用必须先过 RenderLock 级别的串行化。
+
+  const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput);
+  auto [prevTriggered, nextTriggered, fromTilt] = ReaderUtils::detectPageTurn(mappedInput);
+  prevTriggered = prevTriggered || touch.prev;
+  nextTriggered = nextTriggered || touch.next;
+  // [2026-08-19] 长按自动连翻: 按住方向键超延迟后每间隔自动翻一页(仅长按行为=关时启用, 与跳章/转屏互斥)
+  {
+    static ReaderUtils::AutoRepeatState s_autoRepeat;
+    auto repeat = ReaderUtils::detectAutoRepeatPageTurn(mappedInput, s_autoRepeat);
+    prevTriggered = prevTriggered || repeat.prev;
+    nextTriggered = nextTriggered || repeat.next;
+  }
+  // 临时提示(toast): 期间吞掉其它输入, 任意键或 2 秒后自动消失并重绘页面
+  if (toastUntilMs_ != 0) {
+    // [2026-10-26 修复] ignoreNextConfirmRelease_ 置位时, 弹框显示后的第一次 Confirm 释放是"菜单确认
+    //   动作的尾巴"(GO_TO/书签守卫、长按书签等路径设置), 必须先吞掉而不能拿来关弹框 —— 否则用户松开
+    //   确认键的瞬间弹框即被关掉(e-ink 刷新 ~400ms 根本来不及画出), 表现为"GO_TO 完全没效果"。
+    //   吞掉后弹框继续显示, 由下一次按键释放或 2s 超时关闭。
+    if (ignoreNextConfirmRelease_ &&
+        mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      ignoreNextConfirmRelease_ = false;
+      return;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back) ||
+        mappedInput.wasReleased(MappedInputManager::Button::Confirm) || millis() >= toastUntilMs_) {
+      toastUntilMs_ = 0;
+      toastMsg_.clear();
+      // 清提示时一并解除"抑制菜单", 避免之后短按确认键打不开菜单
+      ignoreNextConfirmRelease_ = false;
+      requestUpdate();
+      return;
+    }
+    return;
+  }
+
+  // [2026-10-26 v8 防闪退] 排版期(render 任务/core1 或本任务)检出垃圾文本区(解码跳过率
+  //   ≥60% 的行, 坏文件特征) → 弹一次提示告知用户转换编码或换书; 垃圾区行已在
+  //   layoutPageFromBuffer 清空降级, 不再进渲染(字形 miss 风暴 = 跨核 UAF 引爆器, 已拆除)。
+  //   仅提示一次, 不刷屏。
+  if (textDecodeFailed_ && !textDecodeToastShown_) {
+    textDecodeToastShown_ = true;
+    showToast(tr(STR_TEXT_DECODE_FAILED), /*indexStyle=*/true);
+    return;
+  }
+
+  // 短按确认键 → 打开 TXT 阅读菜单(截图同款); 长按已触发的书签动作会把随后释放吞掉, 避免误开菜单。
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    if (ignoreNextConfirmRelease_) {
+      ignoreNextConfirmRelease_ = false;
+    } else {
+      openReaderMenu();
+    }
+    return;  // 菜单已开或释放已吞掉, 本帧不再处理翻页
+  }
+
+  // 长按(>=BOOKMARK_HOLD_MS) → 把当前页加入/移出书签。
+  //   - 确认键: 始终支持(本阅读器默认行为)。
+  //   - 上/下键: 仅当构建时定义了 -DLONGCLICK=1 才复用此手势(与确认键一致),
+  //     用于"短按上/下翻页、长按下/上键加书签"的二合一布局。
+  // 长按期间不响应翻页(上/下键的短按翻页改由松手结算, 见下方 #if LONGCLICK 分支),
+  // 避免长按过程中误翻页或连翻。
+  const bool bookmarkKeyHeld =
+      mappedInput.isPressed(MappedInputManager::Button::Confirm)
+#if defined(LONGCLICK) && LONGCLICK
+      || mappedInput.isPressed(MappedInputManager::Button::Up)
+      || mappedInput.isPressed(MappedInputManager::Button::Down)
+#endif
+      ;
+  if (bookmarkKeyHeld) {
+    if (mappedInput.getHeldTime() >= ReaderUtils::BOOKMARK_HOLD_MS && !bookmarkLongPressHandled_) {
+      // 【诊断日志】确认已识别为长按(合成键或真实键按住时长达标), 即将调用 addBookmark()
+      LOG_INF("TRS", "Long-press bookmark key: held %lums >= %ums -> addBookmark()",
+              (unsigned long)mappedInput.getHeldTime(), (unsigned long)ReaderUtils::BOOKMARK_HOLD_MS);
+      addBookmark();
+      bookmarkLongPressHandled_ = true;   // 本次长按只触发一次
+      if (mappedInput.isPressed(MappedInputManager::Button::Confirm)) {
+        ignoreNextConfirmRelease_ = true;   // 确认键: 松开不误开菜单
+      }
+#if defined(LONGCLICK) && LONGCLICK
+      ignoreNextUpDownRelease_ = true;      // 上/下键: 松开不误翻页
+#endif
+      requestUpdate();
+    }
+    return;  // 长按期间不响应翻页
+  } else {
+    // 所有书签键均已松开 → 解除长按标志, 允许下次再触发
+    bookmarkLongPressHandled_ = false;
+  }
+
+#if defined(LONGCLICK) && LONGCLICK
+  // LONGCLICK 构建: 上/下键短按(松手)翻页, 长按(>=BOOKMARK_HOLD_MS)已在上方面块处理为加/移书签。
+  // 按住期间 detectPageTurn 对上/下键的贡献已在上方被 return 拦截, 此处仅接管"松手"翻页,
+  // 既保留短按翻页手感, 又避免长按过程中翻页。
+  if (!mappedInput.isPressed(MappedInputManager::Button::Confirm) &&
+      !mappedInput.isPressed(MappedInputManager::Button::Up) &&
+      !mappedInput.isPressed(MappedInputManager::Button::Down)) {
+    if (ignoreNextUpDownRelease_) {
+      // 刚结束一次长按(已加书签), 本次松手不翻页
+      ignoreNextUpDownRelease_ = false;
+    } else if (mappedInput.wasReleased(MappedInputManager::Button::Up)) {
+      if (currentPage > 0) { currentPage--; requestUpdate(); autoTurnLastMs_ = millis(); }  // 上一页 + 手动翻页重置自动翻页计时(Q10)
+      return;
+    } else if (mappedInput.wasReleased(MappedInputManager::Button::Down)) {
+      ensurePageBuilt(currentPage + 1);   // 确保下一页已构建(到 EOF 则 totalPages 同步更新)
+      if (currentPage < totalPages - 1) {
+        currentPage++; requestUpdate(); autoTurnLastMs_ = millis();   // 下一页 + 手动翻页重置自动翻页计时(Q10)
+      } else {
+        onGoHome();                        // 已是末页: 回主页
+      }
+      return;
+    }
+  }
+#endif
+
+  // 自动翻页: 达到设定间隔则自动翻一页(菜单打开时本 loop 不运行, 不与菜单抢输入)。
+  if (autoTurnOption_ > 0) {
+    const uint32_t intervalMs = autoTurnIntervalMs();
+    if (intervalMs > 0 && millis() - autoTurnLastMs_ >= intervalMs) {
+      autoTurnLastMs_ = millis();
+      if (currentPage < totalPages - 1) {
+        ensurePageBuilt(currentPage + 1);
+        if (currentPage < totalPages - 1) {
+          currentPage++;
+          requestUpdate();
+          return;
+        }
+      }
+    }
+  }
+
+  if (!prevTriggered && !nextTriggered) {
+    return;
+  }
+
+  if (prevTriggered && currentPage > 0) {
+    currentPage--;
+    requestUpdate();
+    autoTurnLastMs_ = millis();   // 手动上一页 → 重置自动翻页计时(Q10)
+  } else if (nextTriggered) {
+    ensurePageBuilt(currentPage + 1);   // 确保下一页已构建(到 EOF 则 totalPages 同步更新)
+    if (currentPage < totalPages - 1) {
+      currentPage++;
+      requestUpdate();
+      autoTurnLastMs_ = millis();   // 手动下一页 → 重置自动翻页计时(Q10)
+    } else {
+      onGoHome();
+    }
+  }
+}
+
+void TxtReaderActivity::initializeReader() {
+  if (initialized) {
+    return;
+  }
+
+  // [2026-10-26 优化·去白闪] 入口【不再】释放 _prevFb: 保留 _prevFb 让"Indexing"弹窗走差分刷新(不白闪),
+  //   弹窗上屏后才在 buildPageIndex 内释放 52KB 借给索引构建(见 buildPageIndex 注释), 既给构建留足堆余量,
+  //   又消除入口白闪。构建后若 _prevFb 能重建(堆有 52KB 连续块, pageOffsets 改 vector 后更易)→ 差分快刷
+  //   继续阅读; 重建失败 → 落盘索引 + 静默重启重开本书(Msg7 设计, 用户拍板恢复, 见下方 else 分支)。
+  recomputeLayout();
+
+  //   命中【完整】缓存(indexCacheLoaded && eofReached_) → 直接复用, 秒开 + 精确总页数, 不重建;
+  //   无缓存 / 仅部分缓存 → 走 lazy-first: 仅建落地页偏移, 剩余索引由 render 尾部
+  //   extendIndexBackground() 后台 15ms 增量续建(:1481), 用户无感; _prevFb 不首开释放, 读书全程差分快刷。
+  const bool indexCacheLoaded = loadPageIndexCache();
+  const bool fullCache = (indexCacheLoaded && eofReached_);
+  // [2026-10-27 lazy-first] 提前载入存档阅读位置: 懒建落地页需要 currentPage 已知才能
+  //   ensurePageBuilt(currentPage) 只建到落地页; 旧逻辑 loadProgress() 在文件末尾(:586)调用,
+  //   彼时全量索引已建好无需 currentPage。此处前移对 fullCache 分支同样安全(仅 eofReached_ 时钳制)。
+  loadProgress();
+  if (fullCache) {
+    // 完整缓存: 索引已精确建好, 沿用即可(loadPageIndexCache 已设 totalPages + eofReached_=true);
+    //   同时清零 TXT 构建重启预算(本次重开成功, 预算只统计连续失败, 见 main.cpp txtBuildRestart*)。
+    txtBuildRestartBudgetReset();
+    // [2026-10-26 内存体检·紧配副作用修复] 紧配加载保留了 _prevFb(52KB), 叠加大索引(7649 页 =
+    //   30.6KB)后堆见底 —— 实测 largest=7.9KB/free=20KB: SD 读失败(read -1 → reopen+piecewise
+    //   retry 刷屏)、renderPage 的 PrewarmScope reserve OOM → abort 闪退(addr2line 实证)。
+    //   52KB 基准 + 30KB 索引 + 系统 ~187KB 在 296KB 堆上【不可兼得】, 堆见底时释放基准换运行
+    //   安全: 释放 + 保持 baseless(displayBuffer 在 baseless 下不会自动重建 _prevFb, 防"释放→
+    //   重建→又见底"振荡) + 白刷一次 → 本会话降级 baseless 白刷(稳定, 与借帧重建同款体验)。
+    //   中小书索引极小, 体检必过, 照常全程差分。
+    // [2026-10-27 会话无 _prevFb] onEnter 已置会话 baseless(_prevFb 为 null): 整段体检/重建
+    //   跳过, 保持 baseless 即可 —— 大索引也不再有任何挤爆堆的可能。
+    if (sessionBaseless_) {
+      LOG_INF("TRS", "TxtReader initializeReader: baseless session (no _prevFb) -> skip base restore, full-refresh reading");
+    } else if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 12u * 1024u) {
+      LOG_ERR("TRS", "TxtReader initializeReader: heap drained after cache load (largest<12KB) -> release _prevFb for stable baseless session");
+      display.releasePrevFrameBuffer();
+      display.setBaselessMode(true);
+      renderer.forceSoftClearNext();
+    } else {
+      // 重新拿回 _prevFb 以恢复差分刷新(开书首帧全刷, 无回归); 拿不回则开书白刷一次降级, 不崩。
+      display.setBaselessMode(false); // 仅清标志, 不重建
+      if (!display.ensurePrevFrameBuffer()) {
+        renderer.forceSoftClearNext();
+        LOG_DBG("TRS", "TxtReader initializeReader: fullCache but _prevFb not re-acquired, white-flash open fallback");
+      }
+    }
+  } else {
+    eofReached_ = false;
+    pageOffsets.clear();
+    pageOffsets.push_back(0);  // 第 0 页起点 = 偏移 0
+    // [2026-10-27 lazy-first] 取消首开同步全量构建(buildPageIndex->buildIndexStreaming): 仅建落地页偏移,
+    //   远页恢复交给 render 的 isPageIndexReady->requestJumpToPage 分帧协作态(已有 Indexing 弹窗, :1390);
+    //   剩余索引由 render 尾部 extendIndexBackground() 按 15ms 预算后台续建(:1481), 用户无感。
+    //   _prevFb 不首开释放 -> 读书全程差分快刷; 后台每帧只建一页, 瞬时堆需求极小, 无需借 52K。
+    //   首开不再以 eofReached_ 判失败(懒建下本就 false)-> 删除 Msg7 静默重启逻辑; 后台
+    //   extendIndexBackground 自带 allocFailed->保存部分->下帧重试(:723), 不卡死不崩。
+    constexpr int kLazyBootstrapPages = 30;  // 落地页近首页时同步建(毫秒级, 无弹窗); 远页交给 render 协作态
+    if (currentPage > 0 && currentPage <= kLazyBootstrapPages) {
+      ensurePageBuilt(currentPage);  // 落地页就绪即 render 开读; 失败概率极低, 由后台续建兜底
+    }
+    // 不再调用 buildPageIndex(), 不再 setBaselessMode/ensurePrevFrameBuffer/silentRestart;
+    // display 维持 onEnter 设定的模式(普通会话差分快刷, baseless 会话保持 baseless)。
+  }
+
+  // [2026-09-19 修复] 估算总页数必须【无条件】计算(仅作未到 EOF 时的回退显示):
+  //   命中"部分缓存"(indexCacheLoaded=true 但 eofReached_=false)时上方分支会重建, 此处仍可兜底;
+  //   但重建成功后 eofReached_=true, 下方 if 不覆盖, totalPages 保持精确值。
+  estimatedTotalPages_ = estimateTotalPages();
+  // 未到 EOF(无缓存 / 部分缓存 / 本次建索引失败)时状态栏显示 "当前页/~估算总页";
+  //   命中【完整】缓存或本次建索引成功(eofReached_=true)时 loadPageIndexCache / buildPageIndex 已把
+  //   totalPages 设为精确页数, 此处不覆盖。
+  if (!eofReached_) {
+    totalPages = estimatedTotalPages_;
+  }
+
+  // 作用: 换书/重新初始化时清掉上一次的编码判定, 否则新文件会沿用旧文件的
+  //       编码(例如从 GBK 中文书切到 Shift-JIS 日文书时整本变成乱码)。
+  encodingDetected_ = false;
+  sourceEncoding_ = encoding::Type::Unknown;
+
+  // [2026-10-27 lazy-first] 存档阅读位置 currentPage 已在上方 initializeReader 开头 loadProgress()
+  //   前移载入; 落地页懒建 + render 尾部后台续建已覆盖"保留进度、不回首页"需求, 此处不再调用。
+
+  initialized = true;
+}
+
+
+void TxtReaderActivity::ensurePageBuilt(int targetPage) {
+  if (eofReached_) return;                                   // 已到 EOF, 全部页已算好
+  if (static_cast<int>(pageOffsets.size()) > targetPage) return;  // 已覆盖目标页, 无需再建
+  LOG_DBG("TRS", "ensurePageBuilt: extending index to >= page %d (have %u)", targetPage,
+          (unsigned)pageOffsets.size());
+  // 从最后一页起点继续向后排版, 直到覆盖 targetPage 或到文件末尾。复用 loadPageAtOffset 的逐页布局逻辑。
+  while (!eofReached_ && static_cast<int>(pageOffsets.size()) <= targetPage) {
+    const size_t offset = pageOffsets.back();
+    const size_t fileSize = txt->getFileSize();
+    if (offset >= fileSize) { eofReached_ = true; break; }
+    std::vector<std::string> tempLines;
+    size_t nextOffset = offset;
+    if (!loadPageAtOffset(offset, tempLines, nextOffset)) { eofReached_ = true; break; }
+    if (nextOffset <= offset) { eofReached_ = true; break; }  // 无进展, 防死循环
+    pageOffsets.push_back(nextOffset);
+    if (pageOffsets.size() % 20 == 0) {
+      vTaskDelay(1);          // 周期性让出, 保持系统响应
+      // [修复 2026-09-18] 未订阅时跳过 reset, 避免 "task not found" 噪声
+      resetTaskWatchdogIfSubscribed();  // [2026-09-18 修正] 改用项目封装: 仅当前任务已订阅 TWDT 才喂(本函数在 render 任务内为静默 no-op); loopTask 阻塞等待由 requestUpdateAndWait 喂狗兜底
+      // [2026-10-24 UAF 取证] 堆完整性哨兵(仅记日志不中止): 本函数可能跑在 render 任务, loopTask 可能
+      //   并发分配/释放堆, check_integrity_all 不持堆锁, 中止动作会有假阳性误伤风险, 故只记录证据。
+      if (!heap_caps_check_integrity_all(true)) {
+        LOG_ERR("TRS", "HEAP CORRUPTION during ensurePageBuilt at page %u (offset=%zu)",
+                (unsigned)pageOffsets.size(), offset);
+      }
+    }
+  }
+  if (eofReached_) {
+    // 仅完整构建(到 EOF)后才用精确页数覆盖估算值, 并落盘缓存供下次秒开。
+    const int newTotal = static_cast<int>(pageOffsets.size());
+    if (newTotal != totalPages) totalPages = newTotal;
+    savePageIndexCache();
+  }
+  // 构建期间保持估算值(estimatedTotalPages_), 状态栏显示 "当前页/~估算总页", 不被部分页数覆盖。
+  LOG_DBG("TRS", "ensurePageBuilt: now %u pages (eof=%d)", (unsigned)pageOffsets.size(), (int)eofReached_);
+}
+
+int TxtReaderActivity::estimateTotalPages() {
+  const size_t fileSize = txt->getFileSize();
+  if (fileSize == 0) return 1;
+  // 用样本串测平均字符宽度(像素): 取 20 个等宽近似字符, 避免为估算而排版整本。
+  constexpr int kSampleN = 20;
+  const char* sample = "abcdefghijklmnopqrst";  // 20 chars
+  const int sampleW = renderer.getTextAdvanceX(cachedFontId, sample, EpdFontFamily::REGULAR);
+  const float avgCharW = (sampleW > 0) ? static_cast<float>(sampleW) / kSampleN : 1.0f;
+  const int charsPerLine = std::max(1, static_cast<int>(viewportWidth / avgCharW));
+  // 每页字节 ≈ 每行字符数 × 行数(英文≈1字节/字符; 中文/UTF-8 多字节会使该估值偏小→页数偏多, 后续精确索引会修正)。
+  const int bytesPerPage = std::max(1, charsPerLine * linesPerPage);
+  const int est = static_cast<int>(fileSize / bytesPerPage) + 1;
+  return est < 1 ? 1 : est;
+}
+
+std::string TxtReaderActivity::indexingHintWithTime() const {
+  // [2026-10-27 重构] 耗时分档逻辑上提到 BaseTheme::indexingSubtitle, 多阅读器(TXT/EPUB)共用单一数据源;
+  //   本函数仅做"书源缺失防御"后委托, 行为与旧版逐字等价(STR_INDEXING_HINT + 空格 + 分档耗时句)。
+  if (!txt) return std::string(tr(STR_INDEXING_HINT));  // 防御: 书源对象缺失时退化为仅基础提示
+  return GUI.indexingSubtitle(txt->getFileSize());
+}
+
+void TxtReaderActivity::extendIndexBackground() {
+  if (eofReached_) return;  // 已到 EOF, 索引完整, 无需再建
+  // 每次 render 按固定时间预算增量构建若干页, 多帧后补全并落盘; 屏幕已在本次 render 前刷新, 故不阻塞首屏。
+  // 沿用主任务(Arduino loop)调用, 不另开线程, 避免 SD/字体并发竞争(现有架构所有排版均在主任务)。
+  constexpr uint32_t kBudgetMs = 15;
+  const TickType_t start = xTaskGetTickCount();
+  // [2026-10-23 修复] 同 extendIndexToJumpTarget: 堆碎片化 / SD 读取临时失败绝不可当作 EOF。
+  bool allocFailed = false;
+  while (!eofReached_) {
+    if ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(kBudgetMs)) break;  // 本帧预算用尽, 下次 render 继续
+    const size_t offset = pageOffsets.back();
+    const size_t fileSize = txt->getFileSize();
+    if (offset >= fileSize) { eofReached_ = true; break; }  // 真 EOF
+    std::vector<std::string> tempLines;
+    size_t nextOffset = offset;
+    // 作用: loadPageAtOffset(offset, outLines, nextOffset) -> bool: 从 offset 起排版一页并写下一页起点;
+    //   false 在 offset<fileSize 时只可能是 malloc 失败 / SD 读取失败(临时资源不足), 不可当 EOF。
+    if (!loadPageAtOffset(offset, tempLines, nextOffset)) {
+      allocFailed = true;  // 仅标记中止, 不当 EOF
+      break;
+    }
+    if (nextOffset <= offset) { eofReached_ = true; break; }  // 无进展, 防死循环(真实内容结束)
+    pageOffsets.push_back(nextOffset);
+    if (pageOffsets.size() % 20 == 0) {
+      vTaskDelay(1);         // 周期性让出, 保持系统响应
+      resetTaskWatchdogIfSubscribed();  // [2026-09-18 修正] 改用项目封装: 仅当前任务已订阅 TWDT 才喂(本函数在 render 任务内为静默 no-op)
+    }
+  }
+  if (eofReached_) {
+    const int newTotal = static_cast<int>(pageOffsets.size());
+    if (newTotal != totalPages) totalPages = newTotal;  // 精确总页数覆盖估算值
+    savePageIndexCache();  // 落盘缓存供下次秒开
+    LOG_DBG("TRS", "extendIndexBackground: index complete, %d pages (estimate was %d)", totalPages,
+            estimatedTotalPages_);
+  } else if (allocFailed) {
+    // [2026-10-23 修复] 分配/读取失败时总页数保持原估算值, 不截断; 索引维持"未完成"态(eofReached_=false),
+    //   落盘 eof=0(部分缓存可用), 下次 render 继续续建, 直到堆恢复后补全。绝不污染 totalPages。
+    savePageIndexCache();  // 仅保存已建部分(eof=0), computeIndexSig 同内容则跳过, 不重复写盘
+    LOG_INF("TRS", "extendIndexBackground aborted by alloc/read failure; totalPages kept at estimate %d, will retry", totalPages);
+  }
+}
+
+bool TxtReaderActivity::loadPageAtOffset(size_t offset, std::vector<std::string>& outLines, size_t& nextOffset) {
+  outLines.clear();
+  const size_t fileSize = txt->getFileSize();
+
+  if (offset >= fileSize) {
+    return false;
+  }
+
+  // Read a chunk from file
+  size_t chunkSize = std::min(CHUNK_SIZE, fileSize - offset);
+  // [2026-10-23 修复] 复用成员缓冲 chunkBuf_, 不再每页 malloc/free 8KB:
+  //   预建索引全本排版时(本设备大字号 ~1200 页)1212 次 8KB malloc/free 会把 300KB/无 PSRAM 紧堆
+  //   搅碎(largest 连续块 < 8KB), 导致后续渲染再 malloc(8192) 失败 → 空白页。
+  //   仅当容量不足时 resize(首建全本时一次性扩到 CHUNK_SIZE+1), 之后 resize 到更小 chunkSize 不重新分配, 无碎片。
+  if (chunkBuf_.size() < chunkSize + 1) {
+    chunkBuf_.resize(chunkSize + 1);
+  }
+  uint8_t* buffer = chunkBuf_.data();
+
+  if (!txt->readContent(buffer, offset, chunkSize)) {
+    return false;
+  }
+  buffer[chunkSize] = '\0';
+
+  // [2026-10-23 顺序读] 编码探测 / 字体预热抽离为 detectEncodingIfNeeded / primeFontIfSd,
+  //   与 buildIndexStreaming 共用, 避免重复实现(逻辑与旧内联版本完全一致)。
+  detectEncodingIfNeeded();
+  primeFontIfSd(reinterpret_cast<const char*>(buffer), chunkSize);
+
+  size_t pos = 0;
+  // [2026-10-23 顺序读] 解析逻辑抽离到 layoutPageFromBuffer(与顺序读建索引共用同一套断行/换行/解码)。
+  //   allowPartialFirstLine=true: 本函数用于"跳到任意 offset"的 seek 路径, 保留旧行为(首行跨 8KB
+  //   边界时按当前 8KB 硬分, 下次调用从 offset+pos 重读续排), 分页结果与旧逻辑逐字节一致。
+  bool laid = layoutPageFromBuffer(buffer, chunkSize, offset, fileSize, 0, outLines, &pos,
+                                   /*allowPartialFirstLine=*/true);
+
+  nextOffset = offset + pos;
+
+  // Make sure we don't go past the file
+  if (nextOffset > fileSize) {
+    nextOffset = fileSize;
+  }
+
+  // [2026-10-23] buffer 已是成员 chunkBuf_(复用, 不在此释放), 这里不再 free
+
+  return laid;
+}
+
+// [2026-10-23 顺序读] 编码探测抽离: 首次调用读文件头至多 4KB 探测 sourceEncoding_, 之后幂等 no-op。
+//   与旧 loadPageAtOffset 内联逻辑完全一致(含 UTF-16 BOM / GBK·SJIS 判定, 以及读头失败兜底探当前 chunk)。
+// [2026-10-26 探测期 OOM 守卫] 《良陈美锦》开书秒崩(abort@__cxa_throw, addr2line: detect→
+//   evaluateCandidate→appendDbcs→_M_mutate→operator new): 试解码的 decoded 峰值需求
+//   (4KB 试样 reserve+扩容瞬时 old+new ≈ 24KB 连续块)在开书瞬间紧堆下拿不出来 →
+//   -fno-exceptions 无 handler 直接 terminate。本函数是 10-24 layout 路径守卫的漏网点
+//   (探测路径没有同款堆水位预检)。修法与项目惯例一致: 按最大连续空闲块分档降级试样,
+//   极端时跳过探测落 Unknown(Utf8 直通, 乱码但绝不崩)。配合 Encoding.cpp reserve 上界
+//   2×→3× 修正(消除中途扩容), 4KB 档峰值降到一次性 ~12KB。
+void TxtReaderActivity::detectEncodingIfNeeded() {
+  if (encodingDetected_) {
+    return;
+  }
+  const size_t fileSize = txt->getFileSize();
+  size_t headLen = fileSize > 4096 ? 4096 : fileSize;
+  // 作用: heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) -> size_t, 最大连续可分配块。
+  //   试解码需要一次性 ~12KB(4KB 档)连续块, 按堆水位分档降级试样大小。
+  const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  if (largest < 8 * 1024) {
+    // 极端紧张: 跳过探测。Unknown 在 primeFontIfSd/layout 路径均按 UTF-8 直通处理,
+    // GBK 书会显示乱码, 但开书/阅读全程零额外分配, 绝不崩。下次开书堆恢复即可正常探测。
+    LOG_ERR("TRS", "detectEncoding: heap too low (largest=%u), skip detect -> Unknown", (unsigned)largest);
+    sourceEncoding_ = encoding::Type::Unknown;
+    encodingDetected_ = true;
+    return;
+  }
+  if (largest < 16 * 1024) {
+    headLen = headLen > 2048 ? 2048 : headLen;  // 中档: 2KB 试样(reserve ~6KB)
+  } else if (largest < 24 * 1024) {
+    headLen = headLen > 3072 ? 3072 : headLen;  // 次档: 3KB 试样(reserve ~9KB)
+  }  // else: 4KB 试样(12KB reserve, 现状)
+  if (headLen > 0) {
+    uint8_t* head = static_cast<uint8_t*>(malloc(headLen + 1));
+    if (head) {
+      if (txt->readContent(head, 0, headLen)) {
+        sourceEncoding_ = encoding::detect(head, headLen);
+      } else {
+        // 读文件头失败: 兜底探当前 chunk(至少不比改动前差)。[2026-10-26] chunk 试样
+        // 同样受上面分档约束(headLen 已按堆水位降档), 不再无守卫直探 8KB。
+        sourceEncoding_ = encoding::detect(chunkBuf_.data(), headLen < chunkBuf_.size() ? headLen : chunkBuf_.size());
+      }
+      free(head);
+    } else {
+      // malloc 失败: 兜底探当前 chunk(同上受分档约束)
+      sourceEncoding_ = encoding::detect(chunkBuf_.data(), headLen < chunkBuf_.size() ? headLen : chunkBuf_.size());
+    }
+  } else {
+    sourceEncoding_ = encoding::detect(chunkBuf_.data(), chunkBuf_.size());
+  }
+  encodingDetected_ = true;
+  LOG_INF("TRS", "TXT source encoding: %s (sample=%u, largestAtDetect=%u)", encoding::typeName(sourceEncoding_),
+          (unsigned)headLen, (unsigned)largest);
+}
+
+// [2026-10-23 顺序读] SD 卡字体 advance 表预热抽离: 用窗口码位预热(非 UTF-8 先转码), 与旧逻辑一致。
+void TxtReaderActivity::primeFontIfSd(const char* data, size_t len) {
+  if (!renderer.isSdCardFont(cachedFontId)) {
+    return;
+  }
+  if (sourceEncoding_ == encoding::Type::Utf8 || sourceEncoding_ == encoding::Type::Unknown) {
+    renderer.ensureSdCardFontReady(cachedFontId, data, /*styleMask=*/0x01);
+  } else {
+    // 非 UTF-8: 必须拿【解码后】的码位去预热 advance 表(理由见旧注释)。
+    // [2026-10-24 内存修复] -fno-exceptions 下 std::string::reserve 增长 OOM 会直接 terminate→abort,
+    //   不能靠 try/catch。先查最大连续空闲块能否容纳 primed 缓冲(len*2 字节); 不够则跳过整段预热
+    //   (advance 表渲染期 onGlyphMiss 懒建, 行为等价, 仅首屏稍慢), 绝不崩。
+    //   [2026-10-24 二次加固] 判据加 2KB 余量: reserve(len*2) 实际还需 1 字节 '\0' + malloc 块头,
+    //   原 largest >= len*2 在边界上会放过实际失败的分配(与 layoutPageFromBuffer 解码闸门同款漏洞)。
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= len * 2 + 2048) {
+      std::string primed;
+      primed.reserve(len * 2);
+      encoding::decodeToUtf8(reinterpret_cast<const uint8_t*>(data), len, sourceEncoding_, primed);
+      renderer.ensureSdCardFontReady(cachedFontId, primed.c_str(), /*styleMask=*/0x01);
+    }
+    // else: 堆不够, 跳过预热(advance 表渲染期懒建)
+  }
+}
+
+// [2026-10-23 顺序读] 从窗口 buf[len](对应文件绝对区间 [absBase, absBase+len)) 的 startPos 起排"一页"。
+//   写入 outLines; *nextPos = 页末游标(下一页起点 = absBase + *nextPos)。
+//   allowPartialFirstLine=false(顺序读用): 首行跨窗口边界且非 EOF 时返回 false, 交调用方续读补齐, 避免半行漂移。
+//   allowPartialFirstLine=true(seek 用): 保留旧行为, 首行跨边界也按当前窗口硬分。
+//   编码探测 / 字体预热由调用方负责, 本函数只做"字节→页"的断行 / 换行 / 解码排版, 与旧 loadPageAtOffset 同款。
+bool TxtReaderActivity::layoutPageFromBuffer(const uint8_t* buffer, size_t len, size_t absBase,
+                                            size_t fileSize, size_t startPos,
+                                            std::vector<std::string>& outLines, size_t* nextPos,
+                                            bool allowPartialFirstLine) {
+  outLines.clear();
+  if (startPos >= len) {
+    *nextPos = startPos;
+    return false;
+  }
+
+  size_t pos = startPos;
+
+  // UTF-16 是 2 字节定长单元(LE: 低字节在前 / BE: 高字节在前), 换行符是 2 字节的
+  //   LF 单元(LE: 0A 00 / BE: 00 0A), 而非单字节 0x0A。下面断行推进必须按 2 字节走,
+  //   否则只跳过 LF 的低字节、漏掉其后的 00 高字节, 第二行起整段错位 1 字节 -> 全乱。
+  const bool isUtf16 = (sourceEncoding_ == encoding::Type::Utf16Le ||
+                        sourceEncoding_ == encoding::Type::Utf16Be);
+
+  while (pos < len && static_cast<int>(outLines.size()) < linesPerPage) {
+    // Find end of line
+    size_t lineEnd = pos;
+    if (isUtf16) {
+      // 作用: 按 2 字节单元扫描换行符(LF)。UTF-16LE 的换行是 0A 00、UTF-16BE 是 00 0A;
+      //       单字节扫 0x0A 会误伤"低字节恰好为 0A"的汉字, 且即便找到 LF 也漏掉紧随的
+      //       高字节 00, 导致后续错位。逐 2 字节比对 LF 单元, 找到即停; 越界则视为到末尾。
+      while (lineEnd + 1 < len) {
+        const bool isLf =
+            (sourceEncoding_ == encoding::Type::Utf16Le)
+                ? (buffer[lineEnd] == '\n' && buffer[lineEnd + 1] == '\0')  // LE: 0A 00
+                : (buffer[lineEnd] == '\0' && buffer[lineEnd + 1] == '\n');  // BE: 00 0A
+        if (isLf) break;
+        lineEnd += 2;
+      }
+      if (lineEnd + 1 >= len) lineEnd = len;  // 未命中 LF: 当作本块末尾
+    } else {
+      while (lineEnd < len && buffer[lineEnd] != '\n') {
+        lineEnd++;
+      }
+    }
+
+    // Check if we have a complete line
+    bool lineComplete = (lineEnd < len) || (absBase + lineEnd >= fileSize);
+
+    if (!lineComplete && static_cast<int>(outLines.size()) > 0) {
+      // Incomplete line and we already have some lines, stop here
+      break;
+    }
+    // [2026-10-23 顺序读] 首行跨窗口边界且非 EOF: 顺序读返回 false 交调用方续读补齐,
+    //   避免把半行硬分进当前页(分页偏移漂移)。seek 路径 allowPartialFirstLine=true 跳过此分支。
+    if (!lineComplete && outLines.empty() && !allowPartialFirstLine) {
+      *nextPos = pos;
+      return false;
+    }
+
+    // Calculate the actual length of line content in the buffer (excluding newline)
+    size_t lineContentLen = lineEnd - pos;
+
+    // Check for carriage return (CR)。UTF-16 下 CR 是 2 字节单元(LE: 0D 00 / BE: 00 0D),
+    //   必须比对整个单元, 否则会漏掉紧跟 00 高字节(把 CR 当成正文解码出多余 U+000D)。
+    bool hasCR = false;
+    if (lineContentLen > 0) {
+      if (isUtf16 && lineContentLen >= 2) {
+        hasCR = (sourceEncoding_ == encoding::Type::Utf16Le)
+                    ? (buffer[pos + lineContentLen - 2] == '\r' && buffer[pos + lineContentLen - 1] == '\0')
+                    : (buffer[pos + lineContentLen - 2] == '\0' && buffer[pos + lineContentLen - 1] == '\r');
+      } else if (!isUtf16) {
+        hasCR = (buffer[pos + lineContentLen - 1] == '\r');
+      }
+    }
+    size_t displayLen = hasCR ? lineContentLen - (isUtf16 ? 2 : 1) : lineContentLen;
+
+    // Extract line content for display (without CR/LF)
+    // [2026-10-24 OOM 加固③·line 本体] line 构造即分配 displayLen 字节(无换行长段可达整个 8KB
+    //   窗口), 它发生在下方两道解码闸门之前且自身无任何闸门 —— 堆不够即 abort(-fno-exceptions
+    //   下 throw=terminate)。事前查堆: 不够则本行留空按空行处理(下方 do-while 走段落分隔路径,
+    //   偏移仍按 lineEnd 正确推进), 绝不崩。+64 = malloc 块头/对齐余量。
+    std::string line;
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= displayLen + 64) {
+      line.assign(reinterpret_cast<const char*>(buffer + pos), displayLen);
+    }
+
+    // 作用: 非 UTF-8 源(GBK / Shift-JIS)在【行】级别解码成 UTF-8。
+    //       之所以不整块转码: 下面的 lineBytePos / pos 全部按【原始字节】推进,
+    //       用来算出下一页的文件偏移(nextOffset 会写进 pageOffsets); 一旦整块
+    //       转码, 字节数与 fileSize 就不是一个坐标系了, 翻页会漂移。
+    //       lineMap 记下"输出字节 -> 源字节"的对照, 断行后据此精确回算消耗量。
+    //       按 \n 切行是安全的: GBK/SJIS 的首字节 >= 0x81、尾字节 >= 0x40,
+    //       都不可能是 0x0A, 与 UTF-8 的多字节序列同理。
+    std::vector<uint16_t> lineMap;
+    // [2026-10-26 v8] 跳过坏字节计数: 解码层(appendDbcs)对无法映射的源字节不再产出
+    //   U+FFFD 而是直接跳过, skippedBytes = 本行"解不出来"的源字节数, 供下方垃圾区判据。
+    //   非 DBCS 源(Utf8/Unknown/Utf16)不解码或恒等映射, 恒为 0(判据天然不触发)。
+    size_t skippedBytes = 0;
+    if (!line.empty() && sourceEncoding_ != encoding::Type::Utf8 &&
+        sourceEncoding_ != encoding::Type::Unknown) {
+      // [2026-10-24 内存修复] -fno-exceptions 下 std::string/std::vector 增长 OOM 会直接 terminate→abort,
+      //   不能靠 try/catch(编译也过不了)。先估"解码缓冲(decoded) + 字节映射表(lineMap)"所需最大
+      //   连续块; 超过当前 heap_caps 最大连续空闲块则跳过本行解码(line 留空 → 下面按空源行处理,
+      //   翻页偏移经 lineEnd 仍正确推进), 绝不崩。短行(decodedMax+mapMax 远小于健康 largest)直接
+      //   解码, 免逐行堆遍历开销。
+      //   [2026-10-26 上界修正] 旧预算按"正常 GBK 文本"(decoded ≤1.5×源、map 1.5×源条目)估算,
+      //   在 U+FFFD 风暴(坏文件垃圾区: 每 1 源字节 → 3B UTF-8 + 3 条映射)下严重不足 →
+      //   decodeToUtf8 内部 lineMap reserve 后仍中途 _M_realloc_append → new 失败 abort
+      //   (2026-10-26 14:40 崩溃, addr2line: appendDbcs:199→emitCodepoint:142)。最坏上界:
+      //   decoded ≤ 3L+1 字节、map ≤ (3L+2) 条目×2B —— 按 3× 重算, 超预算的行留空降级。
+      const size_t decodedMax = line.size() * 3 + 16;
+      const size_t mapMax = (line.size() * 3 + 2) * 2;
+      // [2026-10-24 二次加固·跳页 abort 真因] 原判据 largest >= decodedMax+mapMax 在边界上会漏:
+      //   decoded 是 std::string(reserve 实际多要 1 字节 '\0'), 且每次 malloc 有块头/对齐开销;
+      //   decoded 与 lineMap 是两次独立分配(不可能同块), decoded.reserve 先从最大连续块切走一块,
+      //   随后 decodeToUtf8 内部 lineMap->reserve 再要一块时可能只差几十字节 -> 抛 bad_alloc ->
+      //   本工程 -fno-exceptions, throw 即 abort(2026-10-24 跳 3332 页崩溃 backtrace 已 addr2line
+      //   证实: vector<uint16_t>::reserve @ Encoding.cpp:286 <- 本函数 :735 <- extendIndexToJumpTarget)。
+      //   加固: ① 首道闸门加 2KB 余量; ② decoded.reserve 之后、decodeToUtf8 之前重测一次最大连续块
+      //   (此刻 decoded 已切走最大块, lineMap 需要的是"另一块" mapMax 连续空间)。不够则跳过本行解码
+      //   (line 留空 -> 按空源行处理, 翻页偏移经 lineEnd 仍正确推进), 绝不崩。
+      constexpr size_t kDecodeGateMargin = 2048;
+      if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >=
+          decodedMax + mapMax + kDecodeGateMargin) {
+        std::string decoded;
+        decoded.reserve(decodedMax);  // 一个源字节最多膨胀成 3 字节 UTF-8
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= mapMax + 1024) {
+          encoding::decodeToUtf8(reinterpret_cast<const uint8_t*>(line.data()), line.size(),
+                                 sourceEncoding_, decoded, &lineMap, &skippedBytes);
+          line.swap(decoded);
+        } else {
+          line.clear();  // decoded 切块后剩余连续块容不下 lineMap: 跳过解码(不崩溃)
+        }
+      } else {
+        line.clear();  // 堆不够: 本行留空, 跳过解码与建表(不崩溃)
+      }
+    }
+
+    // [2026-10-26 v8 防闪退·垃圾文本降级·跳过坏字节版] 检出"跳过率风暴"行并降级为空行。
+    //   【为什么】坏文件(如《良陈美锦》2MB 二进制垃圾区)逐行解码时几乎每字节都无法映射
+    //   (v8 起解码层直接跳过不产出)。若整行垃圾照常进排版: 解出来的随机假汉字会触发字形
+    //   miss 风暴(onGlyphMiss → SD 读 → 缓存淘汰风暴), 淘汰风暴把跨核 UAF 的竞争窗口
+    //   (方案B 墓碑只是收窄非归零)从理论撞成 9s 必崩。与其收窄窗口, 不如拆引爆器:
+    //   跳过率过高的行【清空按空行降级】—— 不进渲染、不触发 miss, 偏移仍经 lineEnd
+    //   正确推进(下方 line.empty() 分支 pos = lineEnd + 1), 分页不漂移。
+    //   【判据】源行 ≥24B 且跳过字节占比 ≥60%(skippedBytes/line.size(), 整数运算免浮点)。
+    //   正常书偶发个别坏字节(占比通常 <10%)不受影响; 阈值 60% 只拦"整行都是垃圾"的风暴行。
+    //   UTF-8 源不解码(恒等映射), skippedBytes 恒 0, 本判据天然不触发。
+    //   【线程】本函数可能跑在 render 任务(core1), 置位 textDecodeFailed_ 由 loop()(core0)
+    //   消费弹提示 —— bool 跨核良性竞态, 最坏提示晚一帧。
+    if (line.size() >= 24 && skippedBytes * 5 >= line.size() * 3) {  // 跳过率 ≥ 60%
+      if (!textDecodeFailed_) {
+        LOG_INF("TRS", "garbage text detected: skipped %u/%u src bytes on a line; blanking (decode failed)",
+                (unsigned)skippedBytes, (unsigned)line.size());
+      }
+      textDecodeFailed_ = true;
+      line.clear();  // 本行按空行降级: 不渲染、不触发字形 miss, 偏移仍正确推进
+    }
+
+    // Track position within this source line (in bytes from pos)
+    size_t lineBytePos = 0;
+
+    // Emit at least one visual line for each source line (including blank lines),
+    // then continue with wrapping when needed.
+    do {
+      if (line.empty()) {
+        // 段落分隔: 至少 1 行空白; 若开启"段距"(extraParagraphSpacing)再追加 extraParagraphBlankLines_ 行空白。
+        outLines.emplace_back();
+        for (int i = 0; i < extraParagraphBlankLines_; ++i) {
+          outLines.emplace_back();
+        }
+        break;
+      }
+
+      int lineWidth = renderer.getTextAdvanceX(cachedFontId, line.c_str(), EpdFontFamily::REGULAR);
+
+      if (lineWidth <= viewportWidth) {
+        outLines.push_back(line);
+        lineBytePos = displayLen;  // Consumed entire display content
+        line.clear();
+        break;
+      }
+
+      // [2026-09-18 性能修复] 原换行点为 O(L^2): 每次 breakPos 左移 1 就 line.substr(0,breakPos) 重新测量
+      //   整段前缀(getTextAdvanceX 逐字累加 + 子串分配), 长行(Latin 无空格 / CJK 整行无空格)退化成 L 次前缀
+      //   测量, 单页数十行叠加成数百 ms/页 → 打开大书/翻页卡顿。改为【贪心单遍 O(L)】: 逐字累进宽度,
+      //   超宽即断; Latin 优先在最近空格断词, CJK(无空格)在字间断 —— 行为与旧逻辑一致, 测量次数从 O(L^2) 降到 O(L)。
+      size_t bestBreak = 0;       // 最后一个放得下的字符"末尾"位置(不含)
+      int runningW = 0;
+      size_t lastSpace = 0;        // 已放得下区域内最近的空格位置(用于 Latin 断词)
+      bool seenSpace = false;
+      size_t i = 0;
+      while (i < line.length()) {
+        const unsigned char c0 = static_cast<unsigned char>(line[i]);
+        const size_t charLen = (c0 < 0x80) ? 1 : (c0 < 0xE0) ? 2 : (c0 < 0xF0) ? 3 : 4;
+        const size_t adv = (i + charLen <= line.length()) ? charLen : (line.length() - i);
+        char oneChar[5] = {0};
+        memcpy(oneChar, line.data() + i, adv);
+        const int charW = renderer.getTextAdvanceX(cachedFontId, oneChar, EpdFontFamily::REGULAR);
+        if (runningW + charW > viewportWidth) break;  // 当前字放不下, 断在它之前
+        runningW += charW;
+        if (line[i] == ' ') { lastSpace = i; seenSpace = true; }
+        bestBreak = i + adv;     // 这个字放得下, 推进断点(始终落在 UTF-8 字边界)
+        i += adv;
+      }
+      size_t breakPos = bestBreak;
+      // Latin 断词: 放得下区域内有空格则优先断在空格(下一行从空格之后开始, 旧逻辑同语义)
+      if (seenSpace && lastSpace > 0 && lastSpace < bestBreak) {
+        breakPos = lastSpace;
+      }
+      if (breakPos == 0) breakPos = 1;  // 即便首字也超宽, 至少放 1 字, 防死循环
+
+      outLines.push_back(line.substr(0, breakPos));
+
+      // Skip space at break point
+      size_t skipChars = breakPos;
+      if (breakPos < line.length() && line[breakPos] == ' ') {
+        skipChars++;
+      }
+      // 作用: 把"UTF-8 里的推进量"换算回"源文件里的字节推进量"。转码后一个汉字
+      //       从 2 字节(GBK)变 3 字节(UTF-8), 若直接把 skipChars 当原始字节累加,
+      //       每一页都会多算, 翻几页后就表现为丢字或重复半行。
+      //       lineMap 为空 = 没转码(UTF-8 直通), 此时两者恒等, 保持旧行为。
+      size_t consumedSrc = skipChars;
+      if (!lineMap.empty()) {
+        const size_t idx = skipChars < lineMap.size() ? skipChars : lineMap.size() - 1;
+        consumedSrc = lineMap[idx];
+      }
+      lineBytePos += consumedSrc;
+      line = line.substr(skipChars);
+      if (!lineMap.empty()) {
+        // 映射表与剩余文本同步: 丢掉已消耗的前缀, 并把剩下的偏移改成"相对本视觉行"。
+        const size_t drop = skipChars < lineMap.size() ? skipChars : lineMap.size();
+        lineMap.erase(lineMap.begin(), lineMap.begin() + drop);
+        for (auto& v : lineMap) {
+          v = static_cast<uint16_t>(v - consumedSrc);
+        }
+      }
+    } while (!line.empty() && static_cast<int>(outLines.size()) < linesPerPage);
+
+    // Determine how much of the source buffer we consumed
+    if (line.empty()) {
+      // Fully consumed this source line, move past the newline.
+      // UTF-16 换行是 2 字节 -> 跳过整个 LF 单元(LE: 0A 00 / BE: 00 0A);
+      //   只 +1 会漏掉高字节 00, 下一行起错位 1 字节(本次乱码根因)。
+      pos = lineEnd + (isUtf16 ? 2 : 1);
+    } else {
+      // Partially consumed - page is full mid-line
+      // Move pos to where we stopped in the line (NOT past the line)
+      pos = pos + lineBytePos;
+      break;
+    }
+  }
+
+  // Ensure we make progress even if calculations go wrong
+  if (pos == startPos && !outLines.empty()) {
+    // Fallback: at minimum, consume something to avoid infinite loop。
+    // UTF-16 下按 2 字节走, 保持与上面一致的字节对齐, 避免后续错位。
+    pos = startPos + (isUtf16 ? 2 : 1);
+  }
+
+  *nextPos = pos;
+
+  return !outLines.empty();
+}
+
+// [2026-10-13 Plan A] 整本同步建索引: 顺序读一次(每段 8KB 进 chunkBuf_, 窗口尾部不足时续读下一段
+//   并保留半行前缀), 每个字节只读一次 → 阮陈恩静首开 85s→~6s。排版/换行/编码逻辑全部复用
+//   layoutPageFromBuffer(与 seek 路径同款), 分页结果与旧逻辑逐字节一致。
+//   【关键修复】旧实现把全部页偏移攒进 RAM 中的 std::vector<size_t> pageOffsets: 大书(数千页)需
+//     容量 8192 项 = 32KB 连续块, 而构建期堆被字体 advance 表 / 8KB chunk / 逐字位图碎片吃紧
+//     (largest 仅 13.9~15.9KB) → vector 重分配触发 bad_alloc → abort 重启(见 2026-10-13 崩溃)。
+//   改为【流式增量落盘】: 先把 index.bin 头(含占位的 count/eof)写出, 页偏移攒满一个小固定缓冲
+//     (kStreamFlushCount 项 = 1KB)就一次性 f.write 批写卡, EOF/中止时回 seek 补真实 count+eof;
+//     全程 RAM 峰值仅缓冲大小(1KB), 不再需要整块 32KB。构建结束后(堆已恢复)调用 loadPageIndexCache
+//     把整本索引读回 pageOffsets 供 render 使用 —— 该路径与"打开已缓存图书"完全一致, 运行时堆健康
+//     (largest 31.9~43.9KB)故 reserve(numPages) 可成功, 彻底绕开构建期 OOM。
+//   要求 pageOffsets 已含 [0]; 内部设置 eofReached_/totalPages(经 loadPageIndexCache 按落盘 eof 标志回填)。
+void TxtReaderActivity::buildIndexStreaming(size_t fileSize) {
+  if (fileSize == 0) {
+    totalPages = 1;
+    eofReached_ = true;
+    savePageIndexCache();
+    return;
+  }
+
+  // 保证窗口容量 ≥ CHUNK_SIZE+1, 续读时能再 append 一整段 8KB 而不重分配。
+  if (chunkBuf_.size() < CHUNK_SIZE + 1) {
+    chunkBuf_.resize(CHUNK_SIZE + 1);
+  }
+
+  // 初始填充: 读首段 8KB
+  const size_t firstRead = std::min(CHUNK_SIZE, fileSize);
+  if (!txt->readContent(chunkBuf_.data(), 0, firstRead)) {
+    // 首读失败: 维持估算态, 不截断
+    LOG_INF("TRS", "buildIndexStreaming: initial read failed; totalPages kept at estimate %d", totalPages);
+    savePageIndexCache();
+    return;
+  }
+  chunkBuf_[firstRead] = '\0';
+  // [2026-10-23 修正] 编码探测必须在首读之后: 探测正常走"文件头 4KB"(与 loadPageAtOffset 同逻辑),
+  //   仅当读头失败才兜底探当前 chunk; 故 chunkBuf_ 先填好首段, 兜底才能拿到真实数据。primeFontIfSd 依赖
+  //   sourceEncoding_, 必须在它之前完成探测。
+  detectEncodingIfNeeded();
+  primeFontIfSd(reinterpret_cast<const char*>(chunkBuf_.data()), firstRead);
+
+  // ---- Plan A: 流式增量落盘, 不在 RAM 攒整本索引 ----
+  // [index.bin 头布局, 与 savePageIndexCache 完全一致; 仅末尾两字段(count/eof)先写占位, 结束后回补]
+  //   uint32 magic | uint8 version | uint32 fileSize | int32 viewportWidth | int32 linesPerPage |
+  //   int32 cachedFontId | int32 cachedScreenMargin | uint8 alignment | uint8 lineSpacing |
+  //   uint8 paraSpacing | uint32 count(占位) | uint8 eof(占位)。count 位于文件偏移 28, eof 位于 32。
+  constexpr size_t kHdrCountOffset  = 28;
+  constexpr size_t kHdrEofOffset    = 32;
+  constexpr size_t kStreamFlushCount = 256;  // 256 偏移 = 1KB 批写; 7000 页仅 ~28 次 SD 写, 不拖慢开书
+
+  std::string cachePath = txt->getCachePath() + "/index.bin";
+  HalFile f;
+  if (!Storage.openFileForWrite("TRS", cachePath, f)) {
+    // 极罕见(本地缓存目录理应可写): 不落盘, pageOffsets 维持 [0], 由 ensurePageBuilt 按需续建。
+    LOG_ERR("TRS", "buildIndexStreaming: open index.bin failed; fallback to partial-index (rebuild on demand)");
+    return;
+  }
+
+  // 头(末尾两字段占位, 结束后回补)
+  serialization::writePod(f, CACHE_MAGIC);
+  serialization::writePod(f, CACHE_VERSION);
+  serialization::writePod(f, static_cast<uint32_t>(txt->getFileSize()));
+  serialization::writePod(f, static_cast<int32_t>(viewportWidth));
+  serialization::writePod(f, static_cast<int32_t>(linesPerPage));
+  serialization::writePod(f, static_cast<int32_t>(cachedFontId));
+  serialization::writePod(f, static_cast<int32_t>(cachedScreenMargin));
+  serialization::writePod(f, cachedParagraphAlignment);
+  serialization::writePod(f, static_cast<uint8_t>(SETTINGS.lineSpacing));
+  serialization::writePod(f, static_cast<uint8_t>(SETTINGS.extraParagraphSpacing));
+  serialization::writePod(f, static_cast<uint32_t>(0));  // 占位 count, 结束后回补
+  serialization::writePod(f, static_cast<uint8_t>(0));   // 占位 eof, 结束后回补
+
+  // 第 0 页起点 = 偏移 0(与旧逻辑 pageOffsets[0]=0 一致); 计入 builtCount。
+  uint32_t builtCount = 1;
+  serialization::writePod(f, static_cast<uint32_t>(0));
+
+  // 偏移批写缓冲: 攒满 kStreamFlushCount 项一次性写卡, 避免逐条 4 字节写引发 SD 扇区抖动。
+  std::vector<uint32_t> flushBuf(kStreamFlushCount);
+  size_t flushN = 0;
+  auto flushOffsets = [&]() {
+    if (flushN == 0) return;
+    // 作用: HalFile::write(const void*, size_t) -> size_t: 把一批页偏移(连续 uint32)整块写卡;
+    //   单文件顺序写, SdFat 扇区缓存命中, 批量 1KB 仅 1~2 次扇区事务, 开销可忽略。
+    f.write(flushBuf.data(), flushN * sizeof(uint32_t));
+    flushN = 0;
+  };
+
+  size_t windowBase = 0;     // chunkBuf_ 第 0 字节对应的文件绝对偏移
+  size_t windowLen  = firstRead;  // chunkBuf_ 中有效字节数
+  size_t pos = 0;            // 当前解析游标(相对 windowBase)
+
+  bool aborted = false;
+  while (true) {
+    std::vector<std::string> tempLines;
+    size_t nextPos = pos;
+    // 作用: layoutPageFromBuffer(buf,len,absBase,fileSize,startPos,outLines,*nextPos,allowPartialFirstLine)
+    //   -> bool: 从窗口 [absBase,absBase+len) 的 startPos 起排"一页", 返回是否成页(*nextPos=页末游标)。
+    //   allowPartialFirstLine=false: 首行跨窗口边界时返回 false(交由续读补齐), 避免半行错分。
+    bool laid = layoutPageFromBuffer(chunkBuf_.data(), windowLen, windowBase, fileSize, pos,
+                                    tempLines, &nextPos, /*allowPartialFirstLine=*/false);
+    // [2026-10-24 修复·超长行静默断流] 源文件存在 >=8193 字节无换行的超长"行"(实测《良陈美锦》txt
+    //   前 ~272KB 为 GBK 正文, 之后接 ~2MB 二进制垃圾且内嵌 JPEG)时: 顺序窗口(8193B)永远装不下完整
+    //   首行 -> 本函数恒返回 false 且 *nextPos 恒 = pos = 0 -> tail 涨满整个窗口 -> room=0 -> toRead=0
+    //   -> 下方 break 静默退出, eof=0、页数停在断点(用户实测 227 页), 且全程无任何日志。
+    //   降级: 窗口已满(windowLen>=CHUNK_SIZE)且游标未推进(pos==0)且未到 EOF 时, 改用
+    //   allowPartialFirstLine=true 硬切(与 seek 路径 loadPageAtOffset 同款行为), 把超长行按窗口边界
+    //   切成多"页", 构建得以继续推进直至真 EOF(eof=1, 总页数恢复正确)。
+    //   注意条件必须含 pos==0: 窗口满但 pos>0 属"普通行跨越窗口边界", 应走下方续读补齐, 不可硬切。
+    if (!laid && pos == 0 && windowLen >= CHUNK_SIZE && windowBase + windowLen < fileSize) {
+      laid = layoutPageFromBuffer(chunkBuf_.data(), windowLen, windowBase, fileSize, pos,
+                                  tempLines, &nextPos, /*allowPartialFirstLine=*/true);
+    }
+    if (laid) {
+      const size_t pageStart = windowBase + nextPos;   // 下一页起点
+      if (pageStart < fileSize) {
+        // 攒入批写缓冲(不再 push_back 进 RAM 的整本 pageOffsets, 避免 32KB 连续块 OOM)。
+        flushBuf[flushN++] = static_cast<uint32_t>(pageStart);
+        ++builtCount;
+        if (flushN == kStreamFlushCount) flushOffsets();
+      }
+      pos = nextPos;
+    } else {
+      // 窗口耗尽或首行跨边界: 续读下一段(保留未消化尾部, 不丢弃)
+      if (windowBase + windowLen >= fileSize) break;   // 真 EOF(窗口已覆盖文件尾且无内容)
+      const size_t tail = windowLen - pos;             // 未消化字节(通常是半行)
+      if (tail > 0) memmove(chunkBuf_.data(), chunkBuf_.data() + pos, tail);
+      windowBase += pos;
+      const size_t room = chunkBuf_.size() - tail;
+      const size_t toRead = std::min(CHUNK_SIZE, std::min(room, fileSize - (windowBase + tail)));
+      if (toRead == 0) break;
+      if (!txt->readContent(chunkBuf_.data() + tail, windowBase + tail, toRead)) {
+        aborted = true;  // 仅标记中止, 不当 EOF(与 extendIndex 同款安全网)
+        break;
+      }
+      windowLen = tail + toRead;
+      pos = 0;
+      if (windowLen < chunkBuf_.size()) chunkBuf_[windowLen] = '\0';
+      primeFontIfSd(reinterpret_cast<const char*>(chunkBuf_.data()) + tail, toRead);
+    }
+
+    // Yield to other tasks periodically(用 builtCount 计, 因已不再攒整本 vector)
+    if (builtCount % 20 == 0) {
+      vTaskDelay(1);
+      // [2026-09-18 修正] 改用项目封装 resetTaskWatchdogIfSubscribed(): 仅当前任务已订阅 TWDT 才喂,
+      //   未订阅时静默 no-op(不再刷 task not found)。
+      resetTaskWatchdogIfSubscribed();
+      // [2026-10-24 UAF 取证] 堆完整性哨兵: 打开《良陈美锦》(前 ~272KB GBK 正文 + ~2MB 二进制垃圾)首建
+      //   索引 ~8s 后出现 LoadProhibited EXCVADDR=0xa5a5a5a9(0xA5=ESP-IDF 释放堆毒化值, 即 use-after-free
+      //   指针) + IDLE0 栈金丝雀双 panic, 第一 panic 的应用帧被第二 panic 吞掉, 无法回溯。
+      //   heap_caps_check_integrity_all(true) 遍历全部堆块(含 0xA5 毒化校验), 发现损坏时由 IDF 就地打印
+      //   被踩块的地址/大小/归属——把第一现场在崩溃【前】抢救出来。构建期其余任务静止(render 任务在
+      //   ulTaskNotifyTake 睡眠、TaskWorker 无任务), 校验无并发假阳性风险。
+      //   作用: heap_caps_check_integrity_all(bool print) -> bool; true=堆完好, false=发现损坏(详情已打印)。
+      if (!heap_caps_check_integrity_all(true)) {
+        LOG_ERR("TRS", "HEAP CORRUPTION at page %u (fileOff=%zu) - abort index build to preserve scene",
+                (unsigned)builtCount, windowBase + pos);
+        aborted = true;  // 与 SD 读失败同款安全网: eof=0 部分索引落盘, 下次按需续建
+        break;
+      }
+      // [2026-10-24 UAF 取证] loopTask 栈余量哨兵: loopTask 栈从堆分配, 建索引深链(排版→解码→SD 字体
+      //   miss→bidi 整形)逼近 0 时溢出写穿相邻堆块——"堆对象被踩出 0xA5 毒指针"的候选根因之一。
+      //   作用: uxTaskGetStackHighWaterMark(nullptr) -> UBaseType_t, 当前任务栈历史最小剩余(字)。
+      const UBaseType_t loopHwm = uxTaskGetStackHighWaterMark(nullptr);
+      if (loopHwm < 512) {
+        LOG_ERR("TRS", "loopTask stack exhausted (HWM=%u words) at page %u - abort index build",
+                (unsigned)loopHwm, (unsigned)builtCount);
+        aborted = true;
+        break;
+      }
+    }
+  }
+
+  flushOffsets();  // 写残余缓冲(无残留则 no-op)
+
+  // 仅当真的排版到文件尾(window 覆盖 fileSize 且未因读失败中止)才算整本完成; 否则维持未完成态(eof=0),
+  //   下次 render 由 ensurePageBuilt 继续续建(绝不污染 totalPages, 与 2026-10-23 修复一致)。
+  const bool complete = (!aborted && (windowBase + windowLen >= fileSize));
+
+  // 回补真实 count + eof 到头占位区(偏移 28 与 32); 单文件随机写, 仅重写首扇区, 不影响后续偏移。
+  //   HalFile::write 按本机小端落盘, 与 writePod 字节序一致, loadPageIndexCache 的 readPod 可正确还原。
+  const uint32_t finalCount = builtCount;
+  const uint8_t  finalEof   = complete ? 1 : 0;
+  f.seekSet(kHdrCountOffset);
+  f.write(&finalCount, sizeof(finalCount));
+  f.seekSet(kHdrEofOffset);
+  f.write(&finalEof, sizeof(finalEof));
+  f.close();
+
+  // 构建结束后(堆已恢复)把整本索引读回 pageOffsets 供 render 使用; eofReached_/totalPages 由该函数据
+  //   落盘 eof 标志回填(complete 时 eof=1 → totalPages=精确页数; 否则 eof=0 → 维持估算态)。
+  const bool loaded = loadPageIndexCache();
+  if (!loaded) {
+    // 读回失败(极少见, 如 SD 瞬时错误/堆闸门 bail): 维持 pageOffsets=[0] 退化态, render 走
+    //   ensurePageBuilt 续建。注意必须恢复 [0] 起点 —— loadPageIndexCache bail 时已把 vector 清空,
+    //   空 vector 上 ensurePageBuilt 的 pageOffsets.back() 是未定义行为。
+    LOG_ERR("TRS", "buildIndexStreaming: post-build reload failed; offsets unavailable, partial-index fallback");
+    eofReached_ = false;
+    pageOffsets.clear();
+    pageOffsets.push_back(0);  // 恢复退化态起点(首页偏移 0)
+  } else if (aborted) {
+    LOG_INF("TRS", "buildIndexStreaming aborted by read failure; partial cache written (eof=0), totalPages kept at estimate");
+  }
+  LOG_DBG("TRS", "Built page index (streaming): %u pages (eof=%d)", (unsigned)pageOffsets.size(), (int)eofReached_);
+}
+
+void TxtReaderActivity::render(RenderLock&&) {
+  if (!txt) {
+    return;
+  }
+
+  // [2026-10-27 v10 页首收割] 切页渲染的第一件事: 清掉所有已满 2s 宽限期的墓碑, 把上一页
+  //   遗留的可回收内存先还给堆, 再进入 prewarm/正文装载(它们要向 largest 伸手)。
+  //   注意宽限期约束(kFontTombGraceMs=2s): 只能收"已过期"的; 本页翻页过程新产生的
+  //   (如 mini 真拆建的 deferred free)仍要等 2s, 由原有 5 个收割点兜住。
+  //   只在实际释放了内存时打 log, 避免每页刷屏。
+  {
+    const uint32_t freeBefore = ESP.getFreeHeap();
+    SdCardFont::reapTombstonesNow();
+    const uint32_t freeAfter = ESP.getFreeHeap();
+    if (freeAfter > freeBefore) {
+      LOG_DBG("TRS", "page-start reap: +%uB (free %u -> %u, largest=%u)",
+              (unsigned)(freeAfter - freeBefore), (unsigned)freeBefore, (unsigned)freeAfter,
+              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    }
+  }
+
+  // Initialize reader if not done
+  if (!initialized) {
+    initializeReader();
+  }
+
+  // [2026-09-14 WDT 修复·方案A] 懒重建(方向/行距变更)进行中: 索引尚未覆盖目标页, 正文不可渲染,
+  //   只画 "Indexing..." 弹窗; loop() 的 extendIndexToAnchor() 正在预算式扩展, 覆盖完成时
+  //   requestUpdate() 触发本函数重进并走到下方正常路径画 anchor 所在页。
+  if (rebuildPending_) {
+    renderer.clearScreen();
+    // [2026-10-27 用户指令] 索引界面顶部居中加书名(margin 30): 懒重建分帧态用(方向/行距变更等)。
+    //   提示语同样追加预计耗时(懒重建通常只建到目标页, 实际比分档更快, 分档值为保守上限);
+    //   末参传估算总页数。
+    GUI.drawIndexingPopup(renderer, tr(STR_INDEXING), indexingHintWithTime().c_str(),
+                          /*refresh=*/true, txt ? txt->getTitle().c_str() : nullptr,
+                          estimateTotalPages(), static_cast<int>(pageOffsets.size()));
+    // [2026-10-26 去重推屏] drawIndexingPopup 内部已 displayBuffer() 推屏, 不再重复推(同一帧推两遍
+    //   = 面板白跑一遍波形、画面零变化的多余白闪)。
+    return;
+  }
+
+  // [2026-10-26 驻留] indexOnSd_ 时 pageOffsets 恒空(偏移表在 SD), 不能用 empty 判空文件。
+  if (pageOffsets.empty() && !indexOnSd_) {
+    renderer.clearScreen();
+    renderer.drawCenteredText(UI_12_FONT_ID, 300, tr(STR_EMPTY_FILE), true, EpdFontFamily::BOLD);
+    renderer.displayBuffer();
+    return;
+  }
+
+  // Bounds check: 构建期间 totalPages 为估算值, 不能用它钳制 currentPage(否则恢复进度/跳页会被错截);
+  // 仅精确构建(eofReached_)后才用 totalPages 钳制。
+  if (currentPage < 0) currentPage = 0;
+  if (eofReached_ && currentPage >= totalPages) currentPage = totalPages - 1;
+
+  // [2026-09-18 修复②] 打开/恢复进度落在远页(currentPage 远超已建索引)时, 原 ensurePageBuilt(currentPage)
+  //   在此【同步】把索引从首页一路建到 currentPage —— 1499 页大书可达分钟级, 阻塞 render 任务 + 同核饿死
+  //   loopTask → 表现为"打开即卡死"(此前 TWDT 崩溃即同一慢操作被打断, 喂狗修复后转为纯卡死)。
+  //   改为: 未覆盖则进入【分帧协作态】(复用 requestJumpToPage / extendIndexToJumpTarget 机制), 画
+  //   "Indexing..." 弹窗, 由 loop() 按 20ms 预算增量构建, 完成后 requestUpdate() 重绘目标页 —— 与菜单/
+  //   书签跳转同款体验, 设备全程响应(可 Back 退出), 不再冻结。
+  // [2026-10-26 驻留] 覆盖判断改走 isPageIndexReady(驻留态 pageOffsets 恒空, size<=currentPage 恒真
+  //   会让每帧 render 都进 requestJumpToPage → 内部 requestUpdate → 无限重绘循环)。
+  if (!isPageIndexReady(currentPage)) {
+    requestJumpToPage(currentPage);  // 协作: 置 rebuildPending_=true + jumpTargetPage_=currentPage; 已覆盖则仅定位(不置 rebuildPending_)
+    if (rebuildPending_) {  // 确实进入了分帧协作(未覆盖): 画进度弹窗返回, 等 loop() 增量构建
+      renderer.clearScreen();
+      // [2026-10-27 用户指令] 索引界面顶部居中加书名(margin 30): 远跳分帧建索引用(菜单/书签/进度跳转)。
+      //   提示语同样追加预计耗时(远跳只建到目标页, 实际比分档更快, 分档值为保守上限);
+      //   末参传估算总页数。
+      GUI.drawIndexingPopup(renderer, tr(STR_INDEXING), indexingHintWithTime().c_str(),
+                            /*refresh=*/true, txt ? txt->getTitle().c_str() : nullptr,
+                            estimateTotalPages(), static_cast<int>(pageOffsets.size()));
+      // [2026-10-26 去重推屏] 同上: drawIndexingPopup 内部已推屏, 删除重复的 displayBuffer。
+      return;
+    }
+    // 已覆盖(极少见: 调用瞬间被并发覆盖): 落到下方正常渲染
+  }
+
+  // 索引已覆盖 currentPage: ensurePageBuilt 立即返回(no-op), 安全进入正文渲染。
+  ensurePageBuilt(currentPage);
+  if (eofReached_ && currentPage >= totalPages) currentPage = totalPages - 1;  // 精确构建后重新钳制
+
+  // Load current page content
+  // [翻页预取 2026-10-21] 命中上次空闲期预载的下一页正文 → 直接换缓冲, 关键路径上不再有
+  //   loadPageAtOffset 的 SD 读+排版(实测数百 ms、随页内容浮动, 是"按键→画面可见"的最大软段)。
+  //   未命中(反向翻页/跳页/首翻/预取失败)回落原同步加载, 行为零差异。
+  // [预取竞态修复 2026-10-21] displayedPage 必须在装载前【快照】: loopTask 的翻页 currentPage++ 可在
+  //   本 render 管线中段(sync load/DU BUSY 411ms/预取)任意时刻发生, 尾部再读 currentPage 会用过冲后
+  //   的页号做 HIT 判断和预取目标(实测 10-21 log: 22/27 次 render stale —— 预取目标过冲一页, 命中率
+  //   仅 19%)。快照后 HIT 判断/预取基准全部用 displayedPage, 与 loopTask 的递增彻底解耦。
+  const int displayedPage = currentPage;  // 本次 render 实际显示的页(内容装载此刻的页号快照)
+  // [2026-10-26 驻留] 统一取页起点: RAM 模式直取 vector; 驻留模式 O(1) seek index.bin 直读 4B。
+  //   失败(SD 瞬时错误)仅记日志并放弃本帧 —— 屏幕尚未 clearScreen, 保留上一画面, 下次 render 重试。
+  size_t offset = 0;
+  if (!pageOffsetAt(displayedPage, offset)) {
+    LOG_ERR("TRS", "render p%d: pageOffsetAt failed (resident=%d), skip frame", displayedPage, (int)indexOnSd_);
+    // [2026-10-27 墓碑饿死修复] 跳帧 = 本帧不排版不查字形 → 所有原收割点都不会被调到。
+    //   SD 故障期僵尸墓碑(~25KB)无人释放 → 堆钉死 → SD 继续失败 → 继续跳帧(死锁,
+    //   p122~p126 连续 5 页 skip frame 实证)。跳帧路径主动收割, 斩断死锁环。
+    SdCardFont::reapTombstonesNow();
+    // [2026-10-27 v9 skip-frame 自动重渲染] 跳帧时页码已 ++ 但屏幕未动 → 用户再按一次
+    //   会"视觉跳两页"(2026-10-27 log: p1015/p1016 连续 skip 后第三次按键才见 p1017)。
+    //   这里安排 loop() 在 500ms 后重渲染同一页; SD 故障窗口(实测 3~4s)内自动补帧,
+    //   8 次上限 ≈ 4s 后放弃(等下一次按键), 不无限刷 SD。渲染成功路径在下方清零计数。
+    if (pageOffsetRetryCount_ < 8) {
+      pageOffsetRetryPending_ = true;
+      pageOffsetRetryAtMs_ = millis() + 500;
+    }
+    return;
+  }
+  // 页起点读取成功 → 任何未完成的同页重渲染都不再需要(本帧就是成功帧)
+  pageOffsetRetryPending_ = false;
+  pageOffsetRetryCount_ = 0;
+  size_t nextOffset;
+  uint32_t preloadStartMs = millis();
+  if (prefetchValid_ && prefetchForPage_ == displayedPage) {
+    currentPageLines.swap(prefetchLines_);   // O(1) 指针交换, 零拷贝
+    prefetchValid_ = false;
+    prefetchForPage_ = -1;
+    LOG_DBG("TRS", "render p%d: prefetch HIT (saved ~preload ms)", displayedPage);
+  } else {
+    currentPageLines.clear();
+    loadPageAtOffset(offset, currentPageLines, nextOffset);
+    LOG_DBG("TRS", "render p%d: sync load %lu ms (prefetch %s)", displayedPage,
+            (unsigned long)(millis() - preloadStartMs),
+            prefetchValid_ ? "stale" : "none");
+  }
+
+  renderer.clearScreen();
+  renderPage(displayedPage);
+
+  // Save progress
+  saveProgress();
+
+  // 临时提示(加书签/移除等)叠加在已绘制页面之上, 短暂显示后由 loop 清除。
+  // [2026-10-26] indexStyle 提示(跳转守卫"索引建立中")改用"正在索引"大白卡:
+  //   白底黑字 + 放大镜图标 + 加粗标题, 比黑底白字小 toast 醒目易读(用户反馈 toast 看不清)。
+  if (toastUntilMs_ != 0) {
+    if (toastIndexStyle_) {
+      GUI.drawIndexingPopup(renderer, tr(STR_INDEXING), toastMsg_.c_str(), /*refresh=*/false);
+    } else {
+      GUI.drawPopup(renderer, toastMsg_.c_str());
+    }
+    renderer.displayBuffer();
+  }
+
+  // 首屏秒开配套: 每次 render 末尾按时间预算增量补全索引(后台式), 屏幕已在上面刷新, 此处不阻塞首屏。
+  // [翻页预取 2026-10-21] 先做方向性预取(载入 displayedPage+1 正文), 再补全后台索引 —— 推屏已完成的
+  //   空闲期是免费的: 把 SD 读+排版从下一次按键的关键路径挪到这里, 正向连翻时"按键→画面可见"
+  //   直接砍掉整段预载耗时。预取内部自带"已预取过该页则跳过"幂等, 电池图标等额外重绘不会重复读 SD。
+  // [预取竞态修复 2026-10-21] 基准改传 displayedPage(快照)而非尾部现读 currentPage: 若用户按键落在
+  //   本 render 管线中段, currentPage 已 +1, 尾部现读会预取过冲一页(pN+2), 导致下一 render 必 stale。
+  doPrefetchNextPage(displayedPage);
+  extendIndexBackground();
+  // [2026-10-24 UAF 取证] render 管线出口哨兵(仅记日志): 覆盖 drawText(overflow ring)/预取(loadPageAtOffset
+  //   → 排版→SD 字体)/后台补索引整条链, 若 0xa5a5a5a9 类 UAF 发生在渲染期, 此处把被踩块详情打印在崩溃前。
+  //   与 loopTask 并发, 不持堆锁, 假阳性可能 → 只记录不中止。
+  if (!heap_caps_check_integrity_all(true)) {
+    LOG_ERR("TRS", "HEAP CORRUPTION after render pipeline p%d", displayedPage);
+  }
+}
+
+void TxtReaderActivity::doPrefetchNextPage(int basePage) {
+  // [预取竞态修复 2026-10-21] 入参 basePage = 调用方 render 实际显示的页(displayedPage 快照),
+  //   不再尾部现读 currentPage —— 修"按键落在渲染管线中段 → 预取目标过冲 → 下一 render 必 stale"。
+  //   唯一调用点在 render() 尾部, 传 displayedPage 快照。
+  const int target = basePage + 1;
+  // 幂等: 同一目标页已预载成功且仍有效 → 跳过(电池图标等触发 render 重进时不重复读 SD)。
+  // 注意 basePage+1 渲染消费掉预载后 prefetchValid_ 已被置 false, 正常路径不会误跳过。
+  if (prefetchValid_ && prefetchForPage_ == target) return;
+  prefetchValid_ = false;
+  prefetchForPage_ = -1;
+  if (!txt || rebuildPending_) return;              // 懒重建期间由 loop() 主导, 不抢
+  ensurePageBuilt(target);                          // 索引未覆盖则现在建(原为按键现场同步建, 代价挪到空闲期)
+  if (eofReached_ && target >= totalPages) return;  // 已是末页, 无下一页可预取
+  // [2026-10-26 驻留] 覆盖判断改 isPageIndexReady(驻留态 pageOffsets 恒空, 旧判断会禁用预取)。
+  if (!isPageIndexReady(target)) return;
+  const uint32_t t0 = millis();
+  size_t dummyNext;
+  size_t targetOffset = 0;
+  if (!pageOffsetAt(target, targetOffset)) return;  // 驻留直读失败 → 本轮放弃预取, 翻页回落同步加载
+  prefetchLines_.clear();
+  if (loadPageAtOffset(targetOffset, prefetchLines_, dummyNext)) {
+    prefetchForPage_ = target;
+    prefetchValid_ = true;
+    LOG_DBG("TRS", "prefetch p%d done in %lu ms", target, (unsigned long)(millis() - t0));
+  }
+}
+
+void TxtReaderActivity::renderPage(int displayedPage) {
+  const int lineAdvance = lineAdvancePx_;  // 已含行距压缩(紧/常/宽)的逐行步进
+  const int contentWidth = viewportWidth;
+
+  // Render text lines with alignment
+  auto renderLines = [&]() {
+    int y = cachedOrientedMarginTop;
+    for (const auto& line : currentPageLines) {
+      if (!line.empty()) {
+        int x = cachedOrientedMarginLeft;
+        const bool lineIsRtl = BidiUtils::startsWithRtl(line.c_str(), BidiUtils::RTL_PARAGRAPH_PROBE_DEPTH);
+        uint8_t effectiveAlignment = cachedParagraphAlignment;
+        if (lineIsRtl && (effectiveAlignment == CrossPointSettings::LEFT_ALIGN ||
+                          effectiveAlignment == CrossPointSettings::JUSTIFIED)) {
+          effectiveAlignment = CrossPointSettings::RIGHT_ALIGN;
+        }
+        const int textWidth = renderer.getTextAdvanceX(cachedFontId, line.c_str(), EpdFontFamily::REGULAR);
+
+        // Apply text alignment
+        switch (effectiveAlignment) {
+          case CrossPointSettings::LEFT_ALIGN:
+          default:
+            // x already set to left margin
+            break;
+          case CrossPointSettings::CENTER_ALIGN: {
+            x = cachedOrientedMarginLeft + (contentWidth - textWidth) / 2;
+            break;
+          }
+          case CrossPointSettings::RIGHT_ALIGN: {
+            x = cachedOrientedMarginLeft + contentWidth - textWidth;
+            break;
+          }
+          case CrossPointSettings::JUSTIFIED:
+            // For plain text, justified is treated as left-aligned
+            // (true justification would require word spacing adjustments)
+            break;
+        }
+
+        renderer.drawText(cachedFontId, x, y, line.c_str());
+      }
+      y += lineAdvance;
+    }
+  };
+
+  // Font prewarm: scan pass accumulates text, then prewarm, then real render
+  // [2026-10-27 翻案·重接保活(方案A-v2)] 旧回滚记录(见 git 史): keepForNextPage 在 mini 预算
+  //   4~8KB 年代实测无收益(命中率≈0)且谷底更低。现前提已变, 重接 keep 模式重测:
+  //   ① 预算上限 16KB(v2·精确制), 一页覆盖 75/126 字, 高频字跨页必命中(中文 Zipf: 前 100 字
+  //     覆盖 ~50% 语料), 命中率不再≈0;
+  //   ② v8 overflow 槽内缓冲复用: 保活的 32 槽位图不再产生每页 new/free, 常驻零搅动;
+  //   ③ 非保活(每页清场)已被本日 log 实证有害: 每页 dtor/ctor clearCache 制造 ~27KB 僵尸墓碑
+  //     (mini 16K + overflow 位图), 连续快翻(<2s/页)时未满宽限收不掉 → free 63→13K 塌陷 →
+  //     largest 6.9K → SD 失败风暴(p1→p2 实测); 慢翻虽能靠页首收割兜住, 但快翻必复发。
+  //   验证口径: MEM 谷底不再塌到 <20K; 快速连翻无 "failed to seek to bitmap" 风暴;
+  //   prewarmCache(SD) not-found 数显著下降(子集命中生效)。若谷底反而恶化则再次回滚。
+  auto* fcm = renderer.getFontCacheManager();
+  auto scope = fcm->createPrewarmScope(/*keepForNextPage=*/true);
+  renderLines();  // scan pass — text accumulated, no drawing
+  scope.endScanAndPrewarm();
+
+  // BW rendering
+  renderLines();
+  renderStatusBar(displayedPage);
+
+  // 深色模式(阅读反色): 纯黑白面板(supportsGrayscale=false, 如 SSD1680/E39P1)的 anti-aliasing 为空操作,
+  // 显示前整帧翻转即可得到黑底白字; 灰度面板此分支留空(避免与灰度 AA 重显冲突)。
+  if (SETTINGS.readerDarkMode && !renderer.supportsGrayscale()) {
+    renderer.invertScreen();
+  }
+
+  // [2026-10-27] 普通翻页走 baseless 降级分支恒为白刷(v2.4, 用户认可); 周期全刷(每
+  //   SETTINGS.getRefreshFrequency() 页, 计数器见下方 displayWithRefreshCycle)走黑闪全清:
+  //   forceFullClearNext → _forceGcNext → baseless 降级分支跳过白刷 → LUT_GC 黑闪重新饱和黑字/清残影。
+  //   whiteFullRefresh=false(2026-10-26 曾为 true=纯白刷, 现按用户要求改回黑闪周期全刷)。
+  ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh, /*async=*/false, /*whiteFullRefresh=*/false);
+
+  if (SETTINGS.textAntiAliasing) {
+    ReaderUtils::renderAntiAliased(renderer, [&renderLines]() { renderLines(); });
+  }
+  // scope destructor clears font cache via FontCacheManager
+}
+
+void TxtReaderActivity::renderStatusBar(int displayedPage) const {
+  // [2026-10-23 修复 Q9] 状态栏页号必须用 render() 起始处的 displayedPage 快照, 与正文一致;
+  //   原代码此处读实时 currentPage, 若翻页键落在 render 管线的 SD 读/排版窗口内(currentPage 已 +1),
+  //   会出现"正文停在 N、状态栏却显示 N+1"的错位。现在正文与状态栏共用同一快照页号。
+  const float progress = totalPages > 0 ? (displayedPage + 1) * 100.0f / totalPages : 0;
+  std::string title;
+  if (SETTINGS.statusBarSpec().showsTitle()) {
+    title = txt->getTitle();
+  }
+  // [2026-09-19] 索引未到 EOF 时 totalPages 为估算值 → 传 pageCountEstimated=true, 让状态栏显示
+  //   "~当前页/估算总页"(BaseTheme.cpp:886 的 "~" 前缀), 与 initializeReader 的 estimatedTotalPages_
+  //   语义一致; eofReached_ 后 totalPages 为精确值, "~" 自动消失。
+  //   注意: 前面几个可选参数须显式给出(默认值保持原样: paddingBottom=0, textYOffset=0,
+  //   fillMargin=true, isPageBookmarked=false —— 与改动前只传 5 个实参的行为完全一致)。
+  GUI.drawStatusBar(renderer, progress, displayedPage + 1, totalPages, title, /*paddingBottom=*/0,
+                    /*textYOffset=*/0, /*fillMargin=*/true, /*isPageBookmarked=*/false,
+                    /*pageCountEstimated=*/!eofReached_);
+}
+
+void TxtReaderActivity::saveProgress() const {
+  uint8_t data[4];
+  data[0] = currentPage & 0xFF;
+  data[1] = (currentPage >> 8) & 0xFF;
+  data[2] = 0;
+  data[3] = 0;
+  if (!ProgressFile::writeAtomic(txt->getCachePath(), data, sizeof(data))) {
+    LOG_ERR("TRS", "Failed to save progress: page %d", currentPage);
+  }
+  // [2026-08-19] 同步已读进度百分比到最近阅读卡片。算法与 getScreenshotInfo() 一致:
+  // 作用: 百分比 = (当前页+1) / 总页数 * 100; 仅在总页数已知(索引缓存已完整构建)时计算。
+  if (totalPages > 0) {
+    int pct = static_cast<int>((currentPage + 1) * 100.0f / totalPages + 0.5f);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    RECENT_BOOKS.setProgress(txt->getPath(), pct);
+  }
+}
+
+void TxtReaderActivity::loadProgress() {
+  HalFile f;
+  if (Storage.openFileForRead("TRS", txt->getCachePath() + "/progress.bin", f)) {
+    uint8_t data[4];
+    if (f.read(data, 4) == 4) {
+      currentPage = data[0] + (data[1] << 8);
+      // 仅当索引已完整(eofReached_, totalPages 精确)才用 totalPages 钳制; 构建期间 totalPages 为估算值,
+      // 用之钳制会把靠后的恢复进度错截到估算页数内。ensurePageBuilt 会在 render 中按需扩展到 currentPage。
+      if (eofReached_ && currentPage >= totalPages) {
+        currentPage = totalPages - 1;
+      }
+      if (currentPage < 0) {
+        currentPage = 0;
+      }
+      LOG_DBG("TRS", "Loaded progress: page %d/%d", currentPage, totalPages);
+    }
+  }
+}
+
+bool TxtReaderActivity::loadPageIndexCache() {
+  // Cache file format (using serialization module):
+  // - uint32_t: magic "TXTI"
+  // - uint8_t: cache version
+  // - uint32_t: file size (to validate cache)
+  // - int32_t: viewport width
+  // - int32_t: lines per page
+  // - int32_t: font ID (to invalidate cache on font change)
+  // - int32_t: screen margin (to invalidate cache on margin change)
+  // - uint8_t: paragraph alignment (to invalidate cache on alignment change)
+  // - uint32_t: total pages count
+  // - N * uint32_t: page offsets
+
+  // [2026-10-26 驻留防御] 入口先复位驻留态: 函数内任何早退(无缓存/magic/version/排版参数校验失败)
+  //   都必须回到"索引在 pageOffsets RAM"的常规形态, 防止残留 indexOnSd_=true 让 pageOffsetAt 去读旧 SD 索引。
+  indexOnSd_ = false;
+  indexOffsetsStart_ = 0;
+
+  std::string cachePath = txt->getCachePath() + "/index.bin";
+  HalFile f;
+  if (!Storage.openFileForRead("TRS", cachePath, f)) {
+    LOG_DBG("TRS", "No page index cache found");
+    return false;
+  }
+
+  // Read and validate header using serialization module
+  uint32_t magic;
+  serialization::readPod(f, magic);
+  if (magic != CACHE_MAGIC) {
+    LOG_DBG("TRS", "Cache magic mismatch, rebuilding");
+    return false;
+  }
+
+  uint8_t version;
+  serialization::readPod(f, version);
+  if (version != CACHE_VERSION) {
+    LOG_DBG("TRS", "Cache version mismatch (%d != %d), rebuilding", version, CACHE_VERSION);
+    return false;
+  }
+
+  uint32_t fileSize;
+  serialization::readPod(f, fileSize);
+  if (fileSize != txt->getFileSize()) {
+    LOG_DBG("TRS", "Cache file size mismatch, rebuilding");
+    return false;
+  }
+
+  int32_t cachedWidth;
+  serialization::readPod(f, cachedWidth);
+  if (cachedWidth != viewportWidth) {
+    LOG_DBG("TRS", "Cache viewport width mismatch, rebuilding");
+    return false;
+  }
+
+  int32_t cachedLines;
+  serialization::readPod(f, cachedLines);
+  if (cachedLines != linesPerPage) {
+    LOG_DBG("TRS", "Cache lines per page mismatch, rebuilding");
+    return false;
+  }
+
+  int32_t fontId;
+  serialization::readPod(f, fontId);
+  if (fontId != cachedFontId) {
+    LOG_DBG("TRS", "Cache font ID mismatch (%d != %d), rebuilding", fontId, cachedFontId);
+    return false;
+  }
+
+  int32_t margin;
+  serialization::readPod(f, margin);
+  if (margin != cachedScreenMargin) {
+    LOG_DBG("TRS", "Cache screen margin mismatch, rebuilding");
+    return false;
+  }
+
+  uint8_t alignment;
+  serialization::readPod(f, alignment);
+  if (alignment != cachedParagraphAlignment) {
+    LOG_DBG("TRS", "Cache paragraph alignment mismatch, rebuilding");
+    return false;
+  }
+
+  uint8_t cachedLineSpacing;
+  serialization::readPod(f, cachedLineSpacing);
+  if (cachedLineSpacing != SETTINGS.lineSpacing) {
+    LOG_DBG("TRS", "Cache line spacing mismatch, rebuilding");
+    return false;
+  }
+  uint8_t cachedParaSpacing;
+  serialization::readPod(f, cachedParaSpacing);
+  if (cachedParaSpacing != SETTINGS.extraParagraphSpacing) {
+    LOG_DBG("TRS", "Cache paragraph spacing mismatch, rebuilding");
+    return false;
+  }
+
+  uint32_t numPages;
+  serialization::readPod(f, numPages);
+
+  // [2026-09-18] eofReached_ 标志: 部分索引(未到 EOF)也允许落盘, 故缓存须记录是否完整,
+  //   不可再硬编码 true(否则部分缓存被误判为整本 → 钳断导航且永不续建, 见 savePageIndexCache)。
+  uint8_t eofFlag = 0;
+  serialization::readPod(f, eofFlag);
+
+  // [2026-10-26 索引 SD 驻留·大书按需加载] 大书(完整索引 > 8KB, 即 >2048 页)不再把整本偏移表装进 RAM:
+  //   只读头部拿 numPages(=精确总页数) + eofFlag, pageOffsets 保持【空】, 之后每页起点由 pageOffsetAt()
+  //   按页号 O(1) seek index.bin 直读(定长 4B LE 记录, 表起始位置 = 此刻 f.position())。
+  //   动机: 7649 页书索引 30.6KB, 与 52KB _prevFb 在 296KB 堆上不可兼得 —— 三档阶梯/借帧/内存体检
+  //   都只是把崩溃点挪来挪去; 驻留模式直接消掉这 30KB, 重开场景堆余量恢复到中小书水平
+  //   (构建后 _prevFb 归还也大概率成功 → 大书不再需要静默重启)。
+  //   indexOffsetsStart_ 此处记录, 不硬编码头部长度(格式演进鲁棒)。
+  {
+    const size_t exactBytes = static_cast<size_t>(numPages) * sizeof(uint32_t);
+    if (eofFlag != 0 && exactBytes > kSdResidentIndexBytes) {
+      indexOnSd_ = true;
+      indexOffsetsStart_ = f.position();
+      pageOffsets.clear();      // 驻留模式: RAM 偏移表恒空(释放任何残留)
+      eofReached_ = true;       // 头部 eofFlag=1: 完整索引在 SD, 所有页直接可用
+      totalPages = static_cast<int>(numPages);
+      lastSavedIndexSig_ = 0;   // 驻留态永不落盘(savePageIndexCache 早退), 签名无意义
+      LOG_INF("TRS", "loadPageIndexCache: SD-resident index (%u pages, %uB > %uB threshold) -> header only, offsets stay on SD",
+              (unsigned)numPages, (unsigned)exactBytes, (unsigned)kSdResidentIndexBytes);
+      return true;
+    }
+  }
+
+  // Read page offsets
+  // [2026-10-26 精确 reserve + 前置闸门·基督山伯爵建索引闪退修复]
+  //   背景: pageOffsets 已由 deque 改回 vector —— vector 倍增扩容(_M_realloc_append)需要「旧块+新块」
+  //   同时存在的瞬时峰值(4000 页时 ≈ 8KB 旧 + 16KB 新), 而 34s 流式构建结束后堆已碎(largest 实测
+  //   24.9~41.9KB 波动), operator new 失败 → -fno-exceptions 下 terminate→abort
+  //   (addr2line 实证: buildIndexStreaming:1199 → loadPageIndexCache:1592 push_back → new → terminate)。
+  //   旧"每 32 项查 <1KB"闸门只能挡住"堆已死", 挡不住"一次 20KB 级扩容", 形同虚设。
+  //   修复: 读偏移前按文件头 numPages 【一次性精确 reserve】(单块 numPages×4B, 循环内永不扩容,
+  //   消除倍增瞬时峰值), 并在 reserve 前用最大连续块做前置闸门 —— 不够就返回 false 走降级路径:
+  //   · 构建末尾读回失败 → buildIndexStreaming 既有 fallback(eof=0 + ensurePageBuilt 懒建), 不崩;
+  //   · 开书路径失败 → initializeReader 走全量重建(彼时 _prevFb 已借出, 构建有 52KB 余量)。
+  //   作用: heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) -> size_t, 最大连续可分配块。
+  pageOffsets.clear();
+  {
+    // [2026-10-26 三档阶梯·保住 _prevFb 优先] reserve 后循环内零扩容, 只需 numPages×4B 一块连续内存:
+    //   档1 舒适: largest ≥ 精确+4KB → 直接装(谁都不动);
+    //   档2 紧配: largest ≥ 精确+256B → 也直接装, 【保留 _prevFb】—— 实测重开场景 largest=31732B、
+    //        索引 30596B, 差一点就够; 上一版 4KB 粗余量在此误判 → 借出 _prevFb → 52KB 基准回不来
+    //        → 整会话每页白闪 880ms(用户实测炸裂)。紧配下零扩容零大分配, 安全。
+    //   档3 借帧: 连紧配都不够才释放 _prevFb(幂等)重测 —— 牺牲差分换索引, 最后手段。
+    //   都不行才 bail 走降级(构建末=懒建 / 开书=全量重建)。
+    const size_t exactBytes = static_cast<size_t>(numPages) * sizeof(uint32_t);
+    size_t largestNow = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+    if (largestNow >= exactBytes + 4096u) {
+      LOG_DBG("TRS", "loadPageIndexCache: comfy fit (largest=%uB >= %uB), keep everything",
+              (unsigned)largestNow, (unsigned)(exactBytes + 4096u));
+    } else if (largestNow >= exactBytes + 256u) {
+      LOG_INF("TRS", "loadPageIndexCache: tight fit (largest=%uB, exact=%uB), keep _prevFb, no borrow",
+              (unsigned)largestNow, (unsigned)exactBytes);
+    } else {
+      // 作用: display.releasePrevFrameBuffer() —— 释放 ~52KB 差分基准(幂等, null 时直接返回)。
+      display.releasePrevFrameBuffer();
+      largestNow = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+      LOG_INF("TRS", "loadPageIndexCache: released _prevFb for index load, largest now %uB",
+              (unsigned)largestNow);
+      if (largestNow < exactBytes + 256u) {
+        LOG_ERR("TRS", "loadPageIndexCache: heap gate (largest=%uB < need=%uB for %u pages), bail",
+                (unsigned)largestNow, (unsigned)(exactBytes + 256u), (unsigned)numPages);
+        eofReached_ = false;
+        return false;
+      }
+    }
+    // 作用: vector::reserve(n) —— 一次性分配容纳 n 项的连续内存; 此后 push_back 不再触发扩容。
+    pageOffsets.reserve(numPages);
+  }
+
+  for (uint32_t i = 0; i < numPages; i++) {
+    uint32_t offset;
+    serialization::readPod(f, offset);
+    // [2026-10-26] reserve(numPages) 已保证容量, push_back 零扩容零堆分配(readPod 仅栈操作),
+    //   原"每 32 项查 largest<1KB"闸门在紧配场景反而会误杀(余量仅 ~1KB 时差几百字节即触发
+    //   → 白白放弃已加载的缓存重新构建), 已删除。
+    pageOffsets.push_back(offset);
+  }
+
+  eofReached_ = (eofFlag != 0);
+  // 完整构建: 精确总页数 = 索引页数; 部分构建: 保留估算总页数(estimateTotalPages 已在 initializeReader 算好),
+  //   导航/渲染时由 ensurePageBuilt 在 pageOffsets 之后按需续建。
+  if (eofReached_) {
+    totalPages = pageOffsets.size();
+  }
+  LOG_DBG("TRS", "Loaded page index cache: %u pages (eof=%d)", (unsigned)pageOffsets.size(), (int)eofReached_);
+  lastSavedIndexSig_ = computeIndexSig();  // 同步签名: 与已落盘内容一致, 后续无变化时不再重写
+  return true;
+}
+
+uint32_t TxtReaderActivity::computeIndexSig() const {
+  // 【作用】计算当前分页索引的廉价签名: 仅混入"会让 index.bin 字节变化"的字段(文件大小/视口/字体/边距/
+  //         对齐/行距段距/页数/eof), 用于在 savePageIndexCache 入口快速判断索引内容是否与上次落盘一致,
+  //         一致则跳过 SD 写盘, 消除菜单反复进出 / 重复跳页导致的同内容重写。
+  // 【入参】无(读 this 成员与 SETTINGS)。
+  // 【返回值】uint32_t —— 32-bit FNV-1a 哈希。
+  uint32_t h = 2166136261u;  // FNV-1a offset basis
+  auto mix = [&](uint32_t v) {
+    h ^= v;
+    h *= 16777619u;  // FNV-1a prime
+  };
+  mix(static_cast<uint32_t>(txt ? txt->getFileSize() : 0));
+  mix(static_cast<uint32_t>(viewportWidth));
+  mix(static_cast<uint32_t>(linesPerPage));
+  mix(static_cast<uint32_t>(cachedFontId));
+  mix(static_cast<uint32_t>(cachedScreenMargin));
+  mix(static_cast<uint32_t>(cachedParagraphAlignment));
+  mix(static_cast<uint32_t>(SETTINGS.lineSpacing));
+  mix(static_cast<uint32_t>(SETTINGS.extraParagraphSpacing));
+  mix(static_cast<uint32_t>(pageOffsets.size()));
+  mix(static_cast<uint32_t>(eofReached_ ? 1u : 0u));
+  return h;
+}
+
+void TxtReaderActivity::savePageIndexCache() const {
+  // [2026-10-26 驻留] 驻留态绝不写盘: pageOffsets 恒空, 若照常落盘会用"0 页空表"覆盖 SD 上的完整索引,
+  //   下次开书直接废掉。驻留期间索引在 SD 上完好且 RAM 侧零新增, 无需任何写盘。
+  if (indexOnSd_) return;
+
+  std::string cachePath = txt->getCachePath() + "/index.bin";
+
+  // [2026-10-14] 签名未变(索引内容一致)→ 跳过 SD 写盘, 消除菜单反复进出 / 重复跳页的同内容重写。
+  const uint32_t sig = computeIndexSig();
+  if (sig == lastSavedIndexSig_) return;
+
+  HalFile f;
+  if (!Storage.openFileForWrite("TRS", cachePath, f)) {
+    LOG_ERR("TRS", "Failed to save page index cache");
+    return;
+  }
+
+  // Write header using serialization module
+  serialization::writePod(f, CACHE_MAGIC);
+  serialization::writePod(f, CACHE_VERSION);
+  serialization::writePod(f, static_cast<uint32_t>(txt->getFileSize()));
+  serialization::writePod(f, static_cast<int32_t>(viewportWidth));
+  serialization::writePod(f, static_cast<int32_t>(linesPerPage));
+  serialization::writePod(f, static_cast<int32_t>(cachedFontId));
+  serialization::writePod(f, static_cast<int32_t>(cachedScreenMargin));
+  serialization::writePod(f, cachedParagraphAlignment);
+  serialization::writePod(f, static_cast<uint8_t>(SETTINGS.lineSpacing));
+  serialization::writePod(f, static_cast<uint8_t>(SETTINGS.extraParagraphSpacing));
+  serialization::writePod(f, static_cast<uint32_t>(pageOffsets.size()));
+  serialization::writePod(f, static_cast<uint8_t>(eofReached_ ? 1 : 0));  // [2026-09-18] 记录是否完整构建: 部分索引也允许落盘
+
+  // Write page offsets
+  for (size_t offset : pageOffsets) {
+    serialization::writePod(f, static_cast<uint32_t>(offset));
+  }
+
+  LOG_DBG("TRS", "Saved page index cache: %u pages (eof=%d)", (unsigned)pageOffsets.size(), (int)eofReached_);
+  lastSavedIndexSig_ = sig;  // 仅成功落盘后更新签名, 下次同内容即跳过
+}
+
+ScreenshotInfo TxtReaderActivity::getScreenshotInfo() const {
+  ScreenshotInfo info;
+  info.readerType = ScreenshotInfo::ReaderType::Txt;
+  if (txt) {
+    const std::string t = txt->getTitle();
+    snprintf(info.title, sizeof(info.title), "%s", t.c_str());
+    // [2026-10-16] 填图书目录: 截图落到本书自身目录(FsHelpers::extractFolderPath 取 txt 文件父目录)
+    const std::string dir = FsHelpers::extractFolderPath(txt->getPath());
+    snprintf(info.directory, sizeof(info.directory), "%s", dir.c_str());
+  }
+  info.currentPage = currentPage + 1;
+  info.totalPages = totalPages;
+  info.progressPercent = totalPages > 0 ? static_cast<int>((currentPage + 1) * 100.0f / totalPages + 0.5f) : 0;
+  if (info.progressPercent > 100) info.progressPercent = 100;
+  return info;
+}
+
+// =====================================================================
+// [2026-09-12] 阅读菜单 / 书签 / 自动翻页 / 深色 / 阅读时长 相关实现
+// =====================================================================
+
+void TxtReaderActivity::recomputeLayout() {
+  // 缓存当前排版相关设置, 供缓存校验(字体/边距/方向/行距段距 任一变化都需重排)
+  cachedFontId = SETTINGS.getReaderFontId();
+  cachedScreenMargin = SETTINGS.screenMargin;
+  cachedParagraphAlignment = SETTINGS.paragraphAlignment;
+
+  // 计算可视区域四边距(随方向变化), 全局边距外再各 +20 左右留白
+  renderer.getOrientedViewableTRBL(&cachedOrientedMarginTop, &cachedOrientedMarginRight, &cachedOrientedMarginBottom,
+                                   &cachedOrientedMarginLeft);
+  cachedOrientedMarginTop += cachedScreenMargin;
+  cachedOrientedMarginLeft += cachedScreenMargin + 20;
+  cachedOrientedMarginRight += cachedScreenMargin + 20;
+  const uint8_t statusBarHeight = UITheme::getInstance().getStatusBarHeight();
+  cachedOrientedMarginBottom += std::max(static_cast<int>(cachedScreenMargin), static_cast<int>(statusBarHeight));
+
+  viewportWidth = renderer.getScreenWidth() - cachedOrientedMarginLeft - cachedOrientedMarginRight;
+  const int viewportHeight = renderer.getScreenHeight() - cachedOrientedMarginTop - cachedOrientedMarginBottom;
+
+  // 行距(紧/常/宽): 经压缩系数作用于每行步进, 同时决定每页行数。
+  const float compression = SETTINGS.getReaderLineCompression();
+  lineAdvancePx_ = renderer.getLineHeight(cachedFontId, compression);
+  if (lineAdvancePx_ < 1) lineAdvancePx_ = 1;
+  linesPerPage = viewportHeight / lineAdvancePx_;
+  if (linesPerPage < 1) linesPerPage = 1;
+
+  // 段距: extraParagraphSpacing(0 关 / 1 常 / 2 宽) → 段落间额外空视觉行数(默认 1=不额外, 与旧行为一致)
+  extraParagraphBlankLines_ =
+      SETTINGS.extraParagraphSpacing ? (static_cast<int>(SETTINGS.extraParagraphSpacing) - 1) : 0;
+
+  LOG_DBG("TRS", "Viewport: %dx%d, lineAdvance=%d, lines/page: %d, paraBlank=%d", viewportWidth, viewportHeight,
+          lineAdvancePx_, linesPerPage, extraParagraphBlankLines_);
+}
+
+void TxtReaderActivity::openReaderMenu() {
+  if (!txt) return;
+  const int displayPage = currentPage + 1;
+  // 全书进度%: (currentPage+1)/totalPages*100, 四舍五入并钳到 [0,100]。
+  //   钳制原因: 索引构建中 totalPages 为估算值, currentPage 可能 ≥ totalPages → 百分比超 100(如 105%)。
+  //   与 onExit() 的上报百分比(行 80-83)和状态栏 progress(行 936)保持一致的钳制策略。
+  const int bookProgressRaw = totalPages > 0
+      ? static_cast<int>((currentPage + 1) * 100.0f / totalPages + 0.5f)
+      : 0;
+  const int bookProgress = (bookProgressRaw < 0) ? 0 : (bookProgressRaw > 100 ? 100 : bookProgressRaw);
+  // 实时累计: 已存秒数 + 本次会话已过的秒数
+  const uint32_t liveSeconds = readingSecondsTotal_ + (millis() - sessionStartMs_) / 1000;
+  // 作用: startActivityForResult(...) —— 把菜单压栈, 其 result 经 lambda 回传(复用工程通用 MenuResult/PageResult)。
+  //   menu.action 选中动作; menu.lineSpacing/pageTurnOption/orientation 即使取消也回传当前值。
+  startActivityForResult(
+      std::make_unique<TxtReaderMenuActivity>(renderer, mappedInput, txt->getTitle(), liveSeconds, bookProgress,
+                                              displayPage, totalPages, SETTINGS.orientation, autoTurnOption_,
+                                              SETTINGS.readerDarkMode, SETTINGS.lineSpacing),
+      [this](const ActivityResult& result) {
+        // 作用: std::holds_alternative —— 判断 result.data 当前实际承载的变体类型。
+        //   GO_TO 跳转页由菜单直接回传 PageResult, 其它动作回传 MenuResult。
+        if (std::holds_alternative<PageResult>(result.data)) {
+          const auto& pr = std::get<PageResult>(result.data);
+          uint32_t page = (pr.page > 0) ? pr.page - 1 : 0;  // 输入 1-indexed 显示页, 内部 0-indexed
+          LOG_INF("TRS", "GO_TO pr.page=%u -> page %d", (unsigned)pr.page, (int)page);
+          // [2026-10-26 惰性索引] 不再因"未覆盖"直接拒绝: 直接交 requestJumpToPage, 它内部判断 ——
+          //   已覆盖则瞬时直跳; 未覆盖则进入 rebuildPending_ 协作态, 由 loop 预算式续建到目标页
+          //   (带"正在索引"进度弹窗, 短暂延迟), 收尾自动定位画出目标页。随机跳转即此路径。
+          ignoreNextConfirmRelease_ = true;  // 吞掉菜单确认键的释放沿(防进度弹窗刚出就被释放沿关掉)
+          autoTurnLastMs_ = millis();       // 跳页属用户导航 → 重置自动翻页计时
+          requestJumpToPage(static_cast<int>(page));
+          return;
+        }
+        const auto& menu = std::get<MenuResult>(result.data);
+        // 自动翻页间隔/方向/行距段距 总是应用(取消也回传当前值, 等价于"不改")
+        autoTurnOption_ = menu.pageTurnOption;
+        autoTurnLastMs_ = millis();
+        applyPendingMenuSettings(menu);
+        if (!result.isCancelled) {
+          onReaderMenuConfirm(static_cast<TxtReaderMenuActivity::MenuAction>(menu.action));
+        }
+      });
+}
+
+void TxtReaderActivity::onReaderMenuConfirm(TxtReaderMenuActivity::MenuAction action) {
+  switch (action) {
+    case TxtReaderMenuActivity::MenuAction::BOOKMARKS: {
+      // 打开 TXT 书签列表(嵌套子活动); 选中某书签后回传 PageResult, 由本 lambda 跳转。
+      // [2026-10-26 驻留] 原传 pageOffsets const 引用(大书驻留态为空 → 反查恒 0 页), 改注入反查回调,
+      //   内部统一走本活动 pageIndexForOffset(RAM 二分 / SD 二分两态通吃); 父活动栈式存活, this 稳定。
+      auto bm = std::make_unique<TxtReaderBookmarksActivity>(
+          renderer, mappedInput, txt->getPath(),
+          [this](size_t off) { return pageIndexForOffset(off); });
+      startActivityForResult(std::move(bm), [this](const ActivityResult& result) {
+        if (std::holds_alternative<PageResult>(result.data)) {
+          const auto& pr = std::get<PageResult>(result.data);
+          uint32_t page = (pr.page > 0) ? pr.page - 1 : 0;
+          // [2026-10-26 惰性索引] 同 GO_TO: 直接交 requestJumpToPage, 未覆盖时按需续建到目标页(带进度弹窗)。
+          ignoreNextConfirmRelease_ = true;  // 吞掉确认键释放沿, 防进度弹窗刚出即被关掉
+          autoTurnLastMs_ = millis();       // 书签跳页属用户导航 → 重置自动翻页计时(Q10)
+          requestJumpToPage(static_cast<int>(page));
+        }
+      });
+      break;
+    }
+    case TxtReaderMenuActivity::MenuAction::REBUILD_INDEX:
+      // [2026-10-27 用户指令] 重建索引 = 删除旧索引(index.bin) + 重跑首次打开的全量建索引流程
+      //   (原为 rebuildIndex(false) 懒重建: 不删盘上索引、后台分帧扩展)。函数内已含 requestUpdate()。
+      rebuildIndexFull();
+      break;
+    case TxtReaderMenuActivity::MenuAction::DARK:
+      // 深色(阅读反色)切换: 由下一帧 renderPage 的 invertScreen 生效。
+      SETTINGS.readerDarkMode = SETTINGS.readerDarkMode ? 0 : 1;
+      SETTINGS.saveToFile();
+      requestUpdate();
+      break;
+    case TxtReaderMenuActivity::MenuAction::EXIT_READING:
+      onGoHome();
+      break;
+    case TxtReaderMenuActivity::MenuAction::AUTO_PAGE_TURN:
+    case TxtReaderMenuActivity::MenuAction::EXTRA_SPACING:
+    case TxtReaderMenuActivity::MenuAction::ORIENTATION:
+    case TxtReaderMenuActivity::MenuAction::GO_TO:
+      // 这些已在 applyPendingMenuSettings / 菜单内 PageJumpPopup 处理, 无需额外动作
+      break;
+  }
+}
+
+void TxtReaderActivity::applyPendingMenuSettings(const MenuResult& menu) {
+  bool layoutChanged = false;     // 影响排版(方向/行距)→ 需重建索引
+  bool settingsChanged = false;   // 任一持久化字段变化 → 需落盘 NVS
+
+  // 方向: 仅在变化时才切 renderer 方向并重排(取消也回传当前值, 等价于不改)
+  if (SETTINGS.orientation != menu.orientation) {
+    SETTINGS.orientation = menu.orientation;
+    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+    layoutChanged = true;
+    settingsChanged = true;
+  }
+
+  // 自动翻页间隔总是应用(取消也回传当前值)
+  if (SETTINGS.readerAutoTurnOption != menu.pageTurnOption) {
+    SETTINGS.readerAutoTurnOption = menu.pageTurnOption;
+    settingsChanged = true;
+  }
+
+  // 行距段距: 由单一切换同时驱动 lineSpacing(压缩) 与 extraParagraphSpacing(段距)
+  const uint8_t targetLineSpacing = menu.lineSpacing;
+  const uint8_t targetParaSpacing =
+      (targetLineSpacing == CrossPointSettings::TIGHT) ? 0 : (targetLineSpacing == CrossPointSettings::WIDE ? 2 : 1);
+  if (SETTINGS.lineSpacing != targetLineSpacing || SETTINGS.extraParagraphSpacing != targetParaSpacing) {
+    SETTINGS.lineSpacing = targetLineSpacing;
+    SETTINGS.extraParagraphSpacing = targetParaSpacing;
+    layoutChanged = true;
+    settingsChanged = true;
+  }
+
+  if (layoutChanged) {
+    // 保留当前阅读位置后重建索引(字体/边距/方向/行距任一变化都需重排分页)
+    recomputeLayout();
+    rebuildIndex(true);
+  }
+
+  // [2026-10-14] 仅实际变化才写 NVS; 取消菜单(回传当前值)或选非持久项 → 跳过, 消除 flash 磨损。
+  if (settingsChanged) {
+    SETTINGS.saveToFile();
+  }
+  autoTurnLastMs_ = millis();
+}
+
+void TxtReaderActivity::addBookmark() {
+  // [2026-10-26 驻留] 页起点统一走 pageOffsetAt(RAM 直取 / SD 直读), 不再依赖 pageOffsets 非空。
+  if (!txt) return;
+  size_t offset = 0;
+  if (!pageOffsetAt(currentPage, offset)) {
+    LOG_ERR("TRS", "addBookmark: pageOffsetAt(%d) failed, abort", currentPage);
+    return;
+  }
+  // 【诊断日志】确认本函数被调用, 以及当前页摘要来源是否为空(白屏时 currentPageLines 空 → 摘要空)
+  LOG_DBG("TRS", "addBookmark: page=%d offset=%u currentPageLines=%u txt=%d",
+          currentPage, (unsigned)offset, (unsigned)currentPageLines.size(), (int)(txt != nullptr));
+
+  std::vector<TxtBookmarkEntry> bookmarks;
+  TxtBookmarkFile::load(txt->getPath(), bookmarks);
+
+  // 已存在该书签 → 再按一次视为移除(切换语义)
+  const int idx = TxtBookmarkFile::indexOfOffset(bookmarks, offset);
+  if (idx >= 0) {
+    bookmarks.erase(bookmarks.begin() + idx);
+    if (!TxtBookmarkFile::save(txt->getPath(), bookmarks)) {
+      LOG_ERR("TRS", "Failed to save TXT bookmarks after delete");
+    } else {
+      LOG_INF("TRS", "Bookmark REMOVED at page %d (offset %u)", currentPage + 1, (unsigned)offset);
+    }
+    showToast(tr(STR_BOOKMARK_REMOVED));
+    return;
+  }
+
+  TxtBookmarkEntry entry;
+  entry.offset = offset;
+  entry.page = currentPage;
+  // 摘要: 取本页首个非空视觉行(前 1~2 行由 sanitize 截断控制), 清洗后作为辨识文字
+  for (const auto& l : currentPageLines) {
+    if (!l.empty()) {
+      entry.summary = BookmarkUtil::sanitizeBookmarkSummary(l);
+      break;
+    }
+  }
+  entry.percentage = totalPages > 0 ? (currentPage + 1) / static_cast<float>(totalPages) : 0.0f;
+  bookmarks.push_back(entry);
+  TxtBookmarkFile::sortByOffset(bookmarks);
+  if (!TxtBookmarkFile::save(txt->getPath(), bookmarks)) {
+    LOG_ERR("TRS", "Failed to save TXT bookmark");
+    return;
+  }
+  // 【诊断日志】添加成功: 打印落盘页码/偏移/摘要, 便于串口确认长按加书签确实生效
+  LOG_INF("TRS", "Bookmark ADDED at page %d (offset %u) summary='%s'", currentPage + 1,
+          (unsigned)offset, entry.summary.c_str());
+  showToast(tr(STR_BOOKMARK_ADDED));
+}
+
+void TxtReaderActivity::rebuildIndex(bool keepPosition) {
+  // [2026-10-26 驻留] 锚点偏移统一走 pageOffsetAt(驻留态 SD 直读; RAM 态直取 vector)。
+  size_t anchorOffset = 0;
+  if (keepPosition) {
+    pageOffsetAt(currentPage, anchorOffset);  // 失败(理论不可达: 当前页必已建)则回第 0 页
+  }
+  // [2026-10-26 驻留] 布局已变 → 旧驻留索引作废: 退出驻留态, 回到 pageOffsets RAM 懒重建路径
+  //   (历史路径, 大书菜单重排在驻留特性引入前即验证稳定)。重建完成 eofReached_ 后照常落盘,
+  //   下次开书 loadPageIndexCache 会按阈值重新进入驻留态。
+  indexOnSd_ = false;
+  indexOffsetsStart_ = 0;
+  // [2026-09-14 WDT 修复·方案A] 改懒重建: 不再调 buildPageIndex() 全书同步分页 —— 3232 页的书在
+  //   loopTask 里要排分钟级, Task WDT(5s)必爆(设置 Portrait 即崩的根因, backtrace:
+  //   applyPendingMenuSettings:1085 → rebuildIndex → buildPageIndex:334)。改为与 initializeReader
+  //   首屏秒开同构: 索引重置为只有第 0 页, 总页数先用估算值; keepPosition 时置 rebuildPending_,
+  //   由 loop() 的 extendIndexToAnchor() 按时间预算增量扩展到 anchor 偏移被覆盖(期间 render 只画
+  //   "Indexing..." 弹窗), 之后 extendIndexBackground() 在每次 render 末尾继续后台补全剩余索引。
+  pageOffsets.clear();
+  pageOffsets.push_back(0);
+  eofReached_ = false;
+  prefetchValid_ = false;  // [翻页预取 2026-10-21] 布局重建, 页号语义全变, 陈旧预载作废(两分支均需)
+  prefetchForPage_ = -1;
+  jumpTargetPage_ = -1;  // [2026-09-18] 防御: 进入懒重建时清空远跳目标, 避免 loop() 误走 extendIndexToJumpTarget
+  estimatedTotalPages_ = estimateTotalPages();
+  totalPages = estimatedTotalPages_;  // 状态栏先显示 "当前页/~估算总页", eof 后由精确值覆盖
+  if (keepPosition && anchorOffset > 0) {
+    rebuildAnchorOffset_ = anchorOffset;
+    rebuildPending_ = true;
+    currentPage = 0;  // 临时停在第 0 页; 扩展完成后由 extendIndexToAnchor 定位到 anchor 页
+  } else {
+    rebuildPending_ = false;
+    rebuildAnchorOffset_ = 0;
+    currentPage = 0;
+  }
+  requestUpdate();  // 触发一帧: pending 时画 "Indexing..." 弹窗, 否则直接画第 0 页
+}
+
+// =====================================================================
+//  rebuildIndexFull —— 菜单"重建索引": 删除旧索引 + 重跑首次打开的建索引流程
+//  【作用】删除 SD 上的 index.bin(旧分页索引), 复位索引会话态后以 initialized=false
+//         直接重跑 initializeReader() —— 与首次打开完全同一条代码路径:
+//         loadPageIndexCache 必未命中 → buildPageIndex() 同步全量建索引(索引弹窗 +
+//         借 _prevFb 52KB + buildIndexStreaming 顺序读 + 流式落盘新 index.bin)→
+//         建完 loadProgress() 恢复存档阅读位置。构建失败(低堆 OOM / SD 读失败)沿用
+//         首开的"静默重启重开本书"兜底; _prevFb 归还失败走 Msg7 重启重开。
+//  【入参】无(依赖 txt / initialized / 各索引会话态成员)。
+//  【返回值】无(void); 构建失败或 _prevFb 归还失败时经 silentRestart() 重启, 不返回。
+// =====================================================================
+void TxtReaderActivity::rebuildIndexFull() {
+  if (!txt) return;  // 防御: 无书不可能走到这里(菜单仅在阅读会话内可达)
+
+  // ① 删除盘上旧索引(index.bin): progress.bin(阅读进度)与书签文件保留不动。
+  //    作用: Storage.remove(path) —— 删除 SD 卡文件(文件不存在时静默返回)。
+  Storage.remove((txt->getCachePath() + "/index.bin").c_str());
+
+  // ② 复位索引会话态到"尚未初始化"的干净形态(与构造后初值一致), 防陈旧状态渗入重建:
+  indexOnSd_ = false;        // 退出驻留态(loadPageIndexCache 入口也会复位, 双保险)
+  indexOffsetsStart_ = 0;
+  eofReached_ = false;
+  prefetchValid_ = false;    // 陈旧预载作废(重建后页号语义可能全变)
+  prefetchForPage_ = -1;
+  rebuildPending_ = false;   // 清懒重建协作态(若有), 防 loop() 继续跑旧的分帧扩展逻辑
+  rebuildAnchorOffset_ = 0;
+  jumpTargetPage_ = -1;
+  currentPage = 0;           // 先回第 0 页兜底; 建完索引后 initializeReader 尾部 loadProgress() 恢复存档位置
+  initialized = false;       // 关键: 让下方 initializeReader() 真正重跑(否则入口 guard 直接返回)
+
+  // ③ 重跑首次打开的建索引流程(与 onEnter 后首帧 render 调 initializeReader 完全同路径):
+  //    loadPageIndexCache(必未命中) → buildPageIndex 同步全量建索引(弹窗/借帧/流式落盘) →
+  //    失败静默重启重开 / 成功 loadProgress 恢复存档位置 → initialized=true。
+  //    WDT 安全: buildIndexStreaming 循环内 resetTaskWatchdogIfSubscribed() 喂狗(与首开同款)。
+  initializeReader();
+
+  requestUpdate();  // 触发一帧: 画恢复到的存档页(或第 0 页)
+}
+
+// 【作用】懒重建的预算式索引扩展: 每次调用最多花 kRebuildBudgetMs 把 pageOffsets 从最后一页
+//         起点向后排版, 直到覆盖 rebuildAnchorOffset_(pageOffsets.back() > anchor)或到 EOF。
+//         由 loop() 在 rebuildPending_ 期间反复调用 —— 每次返回到 Arduino 外层循环即可喂
+//         Task WDT, 从根本上消除"菜单改方向/行距 → 全书同步分页卡死 loopTask"的 5s WDT abort。
+// 【入参】无(依赖 rebuildAnchorOffset_ / pageOffsets / txt)。
+// 【返回值】无(anchor 已覆盖或到 EOF 时置 rebuildPending_=false, currentPage 定位到 anchor 页)。
+void TxtReaderActivity::extendIndexToAnchor() {
+  if (!txt) {  // 防御: 无书不可能走到这里(rebuildIndex 仅菜单路径调用), 但兜底避免空引用
+    rebuildPending_ = false;
+    return;
+  }
+  constexpr uint32_t kRebuildBudgetMs = 20;  // 每次主循环迭代的排版预算(与 extendIndexBackground 的 15ms 同量级)
+  const TickType_t start = xTaskGetTickCount();
+  const size_t fileSize = txt->getFileSize();
+  while (!eofReached_) {
+    if ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(kRebuildBudgetMs)) break;  // 预算用尽, 下次 loop 继续
+    const size_t offset = pageOffsets.back();
+    if (offset >= fileSize) {
+      eofReached_ = true;
+      break;
+    }
+    std::vector<std::string> tempLines;
+    size_t nextOffset = offset;
+    if (!loadPageAtOffset(offset, tempLines, nextOffset)) {
+      eofReached_ = true;
+      break;
+    }
+    if (nextOffset <= offset) {  // 无进展, 防死循环
+      eofReached_ = true;
+      break;
+    }
+    pageOffsets.push_back(nextOffset);
+    if (pageOffsets.size() % 20 == 0) vTaskDelay(1);  // 周期性让出 CPU, 保持系统响应
+    if (pageOffsets.back() > rebuildAnchorOffset_) break;  // 已越过 anchor, 该偏移必落在刚建好的某页内
+  }
+  // 收尾: anchor 已被覆盖(或索引已到 EOF)→ 定位页码、结束 pending 态并触发真正的页面重绘
+  if (eofReached_ || pageOffsets.back() > rebuildAnchorOffset_) {
+    if (eofReached_) {
+      const int newTotal = static_cast<int>(pageOffsets.size());
+      if (newTotal != totalPages) totalPages = newTotal;  // 精确总页数覆盖估算值
+      savePageIndexCache();  // 与 extendIndexBackground 一致: 完整构建(到 EOF)后落盘缓存供下次秒开
+    }
+    rebuildPending_ = false;
+    currentPage = pageIndexForOffset(rebuildAnchorOffset_);
+    requestUpdate();  // 画 anchor 所在页(正文)
+  }
+}
+
+// 【作用】分帧协作跳转入口(菜单 GO_TO / 书签跳转调用): 若分页索引已覆盖目标页(或已到 EOF), 直接定位并
+//         刷新; 否则进入 rebuildPending_ 协作态, 由 loop() 的 extendIndexToJumpTarget() 按时间预算增量
+//         扩展索引, 期间 render 画 "正在索引" 进度弹窗, 扩展完成后自动定位并画出目标页。彻底取代旧的
+//         同步 ensurePageBuilt(page)(远跳同步建整本索引 → 分钟级阻塞 loopTask → TWDT/冻结)。
+// 【入参】page —— 目标 0-based 页码(调用方已钳制为非负)。
+// 【返回值】无。
+void TxtReaderActivity::requestJumpToPage(int page) {
+  if (eofReached_ || static_cast<int>(pageOffsets.size()) > page) {
+    // 索引已覆盖目标页(或已到 EOF): 直接跳, 无需协作。注意不能用估算 totalPages 钳制(否则会错截靠后进度)。
+    currentPage = page;
+    if (eofReached_ && currentPage >= totalPages) currentPage = totalPages - 1;  // 精确构建后钳制(输入过大)
+    if (currentPage < 0) currentPage = 0;
+    requestUpdate();
+    return;
+  }
+  // 索引未覆盖目标页: 进入分帧协作态, 由 loop() 预算式扩展到目标页。
+  jumpTargetPage_ = page;
+  rebuildPending_ = true;
+  prefetchValid_ = false;  // [翻页预取 2026-10-21] 页号语义即将变化, 陈旧预载作废
+  prefetchForPage_ = -1;
+  // [2026-10-08] 不再为远跳释放 _prevFb: 释放后堆碎片无法回收(用户明确指出), 且打开前已 pre-build 完整索引,
+  //   远跳通常走 requestJumpToPage 直接分支(索引已覆盖), 此处仅作"索引万一未覆盖"的协作兜底, 不再动差分基准。
+
+  requestUpdate();  // 触发一帧: render 画 "正在索引" 进度弹窗
+}
+
+bool TxtReaderActivity::isPageIndexReady(int page) const {
+  // eofReached_=true 表示索引已建到文件末尾(全部页可用); 否则只要 pageOffsets 已含该页起点即视为覆盖。
+  if (eofReached_) return true;
+  return static_cast<int>(pageOffsets.size()) > page;
+}
+
+// 【作用】远跳的分帧协作索引扩展(rebuildPending_ && jumpTargetPage_>=0 时由 loop() 反复调用):
+//         每次最多花 kBudgetMs 把 pageOffsets 从最后一页起点向后排版, 直到覆盖 jumpTargetPage_
+//         (pageOffsets.size() > jumpTargetPage_)或到 EOF; 每次返回到 Arduino 外层循环即可喂 Task WDT,
+//         从根本上消除"远跳同步 ensurePageBuilt → 分钟级阻塞 loopTask → TWDT/冻结"的问题。
+//         覆盖完成/到 EOF 时置 rebuildPending_=false、jumpTargetPage_=-1, 把 currentPage 定位到目标页
+//         (超出实际总页数则钳制到最后一页), 随后 requestUpdate() 画出目标页正文。
+// 【入参】targetPage —— 目标 0-based 页码。
+// 【返回值】无。
+void TxtReaderActivity::extendIndexToJumpTarget(int targetPage) {
+  if (!txt) {  // 防御: 无书兜底, 避免空引用
+    rebuildPending_ = false;
+    jumpTargetPage_ = -1;
+    return;
+  }
+  constexpr uint32_t kBudgetMs = 20;  // 与 extendIndexToAnchor 同量级(每次主循环迭代的排版预算)
+  const TickType_t start = xTaskGetTickCount();
+  const size_t fileSize = txt->getFileSize();
+  // [2026-10-08] 已撤销"每帧重建前复位释放 _prevFb": 不再为远跳释放差分基准(见 requestJumpToPage 注释)。
+  // [2026-10-23 修复] 堆碎片化 / SD 读取临时失败的标记: 这种"资源不足"绝不可当作 EOF。
+  //   原实现把 loadPageAtOffset 的任意失败都置 eofReached_=true, 残缺索引会以 eof=1 落盘,
+  //   下次开书 loadPageIndexCache 读回就把 totalPages 设成截断值(用户报告"总页数变小"的根因)。
+  bool allocFailed = false;
+  while (!eofReached_) {
+    if ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(kBudgetMs)) break;  // 预算用尽, 下次 loop 继续
+    const size_t offset = pageOffsets.back();
+    if (offset >= fileSize) { eofReached_ = true; break; }  // 真 EOF: 已越过文件尾, 合法收尾
+    std::vector<std::string> tempLines;
+    size_t nextOffset = offset;
+    // 作用: loadPageAtOffset(offset, outLines, nextOffset) -> bool: 从 offset 起排版一页,
+    //   下一页起点写入 nextOffset; true=成功推进一页, false=失败。失败来源二选一:
+    //   ①offset>=fileSize(上方已拦截, 此处不会触发); ②offset<fileSize 时 malloc(chunkSize+1)
+    //   因堆碎片化失败 或 SD 读取失败 —— 属"临时资源不足", 绝非真 EOF, 不得置 eofReached_。
+    if (!loadPageAtOffset(offset, tempLines, nextOffset)) {
+      allocFailed = true;  // 仅标记中止, 不当 EOF
+      break;
+    }
+    if (nextOffset <= offset) {  // 无进展, 防死循环(真实内容结束, 视为 EOF)
+      eofReached_ = true;
+      break;
+    }
+    pageOffsets.push_back(nextOffset);
+    if (pageOffsets.size() % 20 == 0) {
+      vTaskDelay(1);         // 周期性让出 CPU, 保持系统响应
+      resetTaskWatchdogIfSubscribed();  // [2026-09-18 修正] 改用项目封装: 仅当前任务已订阅 TWDT 才喂(本函数在 loop 协作态内运行于 loopTask, 此处真正生效; render 路径内则为静默 no-op)
+    }
+    if (static_cast<int>(pageOffsets.size()) > targetPage) break;  // 已覆盖目标页, 该页偏移必已算好
+  }
+  // 收尾: 目标页已被覆盖 / 到真 EOF / 分配失败(退化为已建索引末页)→ 结束协作态并重绘
+  if (eofReached_ || allocFailed || static_cast<int>(pageOffsets.size()) > targetPage) {
+    if (eofReached_) {
+      const int newTotal = static_cast<int>(pageOffsets.size());
+      if (newTotal != totalPages) totalPages = newTotal;  // 仅真 EOF 才覆盖总页数(精确值)
+    } else if (allocFailed) {
+      // [2026-10-23 修复] 分配/读取失败时总页数保持原估算值, 不被残缺索引截断;
+      //   索引维持"未完成"态(eofReached_=false), 落盘 eof=0(见 savePageIndexCache), 属"部分缓存可用",
+      //   下次开书不会误判为整本(loadPageIndexCache 仅当 eofFlag!=0 才 totalPages=size)。
+      LOG_INF("TRS", "Jump index aborted by alloc/read failure; totalPages kept at estimate %d, partial cache saved", totalPages);
+    }
+    // [2026-09-18] 无论是否到 EOF 都落盘已建索引: 部分构建(停在中间页)也能缓存, 下次打开秒开;
+    //   eofReached_ 标志已随缓存写入, 恢复时为"未到 EOF"续建态, 不会误判为整本(见 loadPageIndexCache)。
+    savePageIndexCache();
+    rebuildPending_ = false;
+    jumpTargetPage_ = -1;
+    // 目标页定位: 真 EOF→超出钳到末页; 分配失败(索引未完)→钳到已建索引末页(尽力而为);
+    //   正常覆盖目标页→直接定位到目标页。
+    currentPage = targetPage;
+    if (eofReached_ && currentPage >= totalPages) currentPage = totalPages - 1;
+    if (allocFailed && currentPage >= static_cast<int>(pageOffsets.size()))
+      currentPage = static_cast<int>(pageOffsets.size()) - 1;
+    if (currentPage < 0) currentPage = 0;
+    // [2026-10-23 诊断] 抓 Go To 的 +1: 确认收尾后的最终 currentPage 与 targetPage / 索引 size 是否一致。
+    //   若此处 currentPage 已比 targetPage 大 1, 说明 +1 发生在 requestJumpToPage 之前的输入/换算环节;
+    //   若此处正确(=targetPage)但显示仍 134, 则 +1 在 render 之前的某处(可对照上方 GO_TO log 的 pr.page)。
+    LOG_INF("TRS", "jump done: targetPage=%d currentPage=%d size=%u allocFailed=%d",
+            targetPage, currentPage, (unsigned)pageOffsets.size(), (int)allocFailed);
+    // [2026-10-08] 已撤销"操作结束恢复 _prevFb": 远跳期间从不释放差分基准(见 requestJumpToPage), 故无需恢复;
+    //   差分基准自始至终保留, 目标页渲染走正常 DU 差分无闪。
+    requestUpdate();  // 画目标页正文
+  }
+}
+
+bool TxtReaderActivity::pageOffsetAt(int page, size_t& out) {
+  // 【作用】[2026-10-26 索引 SD 驻留] 统一取页起点: RAM 模式直取 pageOffsets[page];
+  //         驻留模式每调用独立 open → seekSet(indexOffsetsStart_ + page*4) → read 4B LE → close。
+  //         不保留共享 HalFile 成员: render 与 loopTask 并发(2026-10-24 UAF 取证已证并行), 共享句柄的
+  //         seek/read 位置会被互相踩; 每次独立开文件则互不干扰(与 loadPageAtOffset 每页读 SD 同风险面)。
+  //         开销: SdFat 打开+定位+读 4B ≈ 毫秒级, 远小于每页 8KB 正文读, 翻页路径无感。
+  // 【入参】page — 0-based 页号; out — 成功时写入页起点字节偏移。
+  // 【返回值】bool — true=成功; false=页号非法 / SD 打开或读写失败 / RAM 态索引未覆盖该页。
+  if (page < 0) return false;
+  if (indexOnSd_) {
+    HalFile f;
+    if (!Storage.openFileForRead("TRS", txt->getCachePath() + "/index.bin", f)) {
+      LOG_ERR("TRS", "pageOffsetAt: open index.bin failed (page %d)", page);
+      return false;
+    }
+    uint32_t v = 0;
+    // 作用: seekSet(pos) —— 把文件读写位置移到第 page 条记录(4B LE 定长, 相对偏移表起始 indexOffsetsStart_);
+    //       read(&v, 4) —— 读 4 字节小端页起点。任一失败即 SD 瞬时错误, 上层按"本帧放弃/回落同步"处理。
+    if (!f.seekSet(indexOffsetsStart_ + static_cast<size_t>(page) * sizeof(uint32_t)) ||
+        f.read(&v, sizeof(uint32_t)) != static_cast<int>(sizeof(uint32_t))) {
+      LOG_ERR("TRS", "pageOffsetAt: seek/read failed (page %d)", page);
+      return false;
+    }
+    out = v;
+    return true;
+  }
+  if (static_cast<int>(pageOffsets.size()) <= page) return false;
+  out = pageOffsets[page];
+  return true;
+}
+
+int TxtReaderActivity::pageIndexForOffset(size_t offset) {
+  // [2026-10-26 驻留] 驻留态走 SD 二分: log2(总页数)≈13 次 4B 直读(书签反查/锚点定位等低频路径, 开销无感)。
+  if (indexOnSd_) {
+    int lo = 0;
+    int hi = totalPages - 1;
+    int ans = 0;
+    while (lo <= hi) {
+      const int mid = (lo + hi) / 2;
+      size_t v = 0;
+      if (!pageOffsetAt(mid, v)) break;  // SD 瞬时错误: 返回已得的安全下界
+      if (v <= offset) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return ans;
+  }
+  if (pageOffsets.empty()) return 0;
+  // 二分找最大的 i 使 pageOffsets[i] <= offset(即"该偏移落在第 i 页起点或之后")
+  int lo = 0;
+  int hi = static_cast<int>(pageOffsets.size()) - 1;
+  int ans = 0;
+  while (lo <= hi) {
+    const int mid = (lo + hi) / 2;
+    if (pageOffsets[mid] <= offset) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans;
+}
+
+void TxtReaderActivity::showToast(const char* msg, bool indexStyle) {
+  toastMsg_ = msg;
+  toastIndexStyle_ = indexStyle;  // 记录本次提示的样式(大白卡/小 toast), render 时按此选择绘制函数
+  toastUntilMs_ = millis() + 2000;
+  requestUpdate();
+}
+
+uint32_t TxtReaderActivity::autoTurnIntervalMs() const {
+  // autoTurnOption_ 为间隔秒数(2..60); 转为毫秒间隔。0 或越界 → 0(不自动翻页)。
+  if (autoTurnOption_ == 0 || autoTurnOption_ > 60) return 0;
+  return static_cast<uint32_t>(autoTurnOption_) * 1000UL;
+}
+
+uint32_t TxtReaderActivity::loadReadingSeconds() const {
+  if (!txt) return 0;
+  const std::string path = txt->getCachePath() + "/reading_time.bin";
+  HalFile f;
+  // 作用: Storage.openFileForRead(tag, path, HalFile&) —— 以只读打开 SD 文件; 不存在返回 false。
+  if (Storage.openFileForRead("TRS", path.c_str(), f)) {
+    uint8_t data[4] = {0, 0, 0, 0};
+    if (f.read(data, 4) == 4) {
+      f.close();
+      // 4 字节小端: byte0=LSB ... byte3=MSB
+      return static_cast<uint32_t>(data[0]) | (static_cast<uint32_t>(data[1]) << 8) |
+             (static_cast<uint32_t>(data[2]) << 16) | (static_cast<uint32_t>(data[3]) << 24);
+    }
+    f.close();
+  }
+  return 0;
+}
+
+void TxtReaderActivity::saveReadingSeconds(uint32_t totalSeconds) {
+  if (!txt) return;
+  const std::string path = txt->getCachePath() + "/reading_time.bin";
+  HalFile f;
+  // 作用: Storage.openFileForWrite(tag, path, HalFile&) —— 以覆盖写打开 SD 文件(不存在则创建)。
+  if (!Storage.openFileForWrite("TRS", path.c_str(), f)) {
+    LOG_ERR("TRS", "Failed to open reading_time.bin for write");
+    return;
+  }
+  const uint8_t data[4] = {static_cast<uint8_t>(totalSeconds & 0xFF),
+                            static_cast<uint8_t>((totalSeconds >> 8) & 0xFF),
+                            static_cast<uint8_t>((totalSeconds >> 16) & 0xFF),
+                            static_cast<uint8_t>((totalSeconds >> 24) & 0xFF)};
+  if (f.write(data, 4) != 4) {
+    LOG_ERR("TRS", "Failed to write reading_time.bin");
+  }
+  f.close();
+}

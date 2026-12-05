@@ -1,0 +1,18 @@
+# E39P1 OTA partition table - 16MB Flash (dual OTA: ota_0 + ota_1 + otadata; coredump shrunk to 300KB, freed space split to both OTA slots)
+# Usage: enable SystemUpdateActivity OTA (esp_ota_write + esp_ota_set_boot_partition).
+# Notes:
+#   1. No factory partition - 16MB cannot hold 3 x 5.3MB app slots, so only ota_0/ota_1 A/B (7.75MB each).
+#      First flash (pio run -t upload, offset=0x10000) writes into ota_0; when otadata is all 0xFF
+#      (uninitialized) the arduino-esp32 stage-2 bootloader auto-selects ota_0 to boot.
+#   2. otadata must sit before 0x10000: nvs(0x9000)+phy_init(0xD000)+otadata(0xE000) packed in first 64KB,
+#      app starts at 0x10000 to align with board_upload.offset_address=0x10000 (first flash won't erase otadata).
+#   3. coredump kept at tail so crash dumps still land on Flash (/crash_report.txt written by HalSystem).
+#      Now 300KB (0x4b000): DRAM capture is OFF (sdkconfig CONFIG_ESP_COREDUMP_CAPTURE_DRAM unset),
+#      so typical dumps (TCB + task stacks, max 64 x 1792B = 112KB) fit; heavy task loads may truncate tail stacks.
+# Name,         Type, SubType,  Offset,   Size
+nvs,           data, nvs,      0x9000,  0x4000
+phy_init,      data, phy,      0xD000,  0x1000
+otadata,       data, ota,      0xE000,  0x2000
+ota_0,         app,  ota_0,    0x10000, 0x7c0000
+ota_1,         app,  ota_1,    0x7d0000,0x7c0000
+coredump,      data, coredump, 0xf90000,0x4b000

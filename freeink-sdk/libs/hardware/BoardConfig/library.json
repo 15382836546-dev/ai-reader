@@ -1,0 +1,10 @@
+{
+  "name": "BoardConfig",
+  "version": "2.0.0",
+  "description": "",
+  "keywords": "board, config, hal, pins",
+  "authors": [{"name": "FreeInk SDK Contributors"}],
+  "dependencies": {},
+  "platforms": "espressif32",
+  "frameworks": ["arduino"]
+}
